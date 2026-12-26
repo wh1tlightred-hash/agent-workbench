@@ -5,6 +5,7 @@
     <UseWPF>true</UseWPF>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <AssemblyName>AgentWorkbench</AssemblyName>
+    <ApplicationIcon>workbench.ico</ApplicationIcon>
     <RootNamespace>Workbench.Desktop</RootNamespace>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
   </PropertyGroup>
@@ -14,5 +15,6 @@
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3537.50" />
+    <EmbeddedResource Include="UI/*" />
   </ItemGroup>
 </Project>
