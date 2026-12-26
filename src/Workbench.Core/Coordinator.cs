@@ -10,6 +10,11 @@ public sealed class Coordinator : IDisposable
     private readonly ISecrets secrets;
     private readonly IAgent agent;
     private readonly List<Project> projects;
+    private Appearance appearance;
+    private Dictionary<Provider,bool> programs = [];
+    private bool canInstall;
+    private CancellationTokenSource? connecting;
+    private const string DshSecret = "dsh:headless";
     private readonly Dictionary<Job, CancellationTokenSource> running = [];
     private bool disposed;
     private readonly Channel<string> updates = Channel.CreateUnbounded<string>();
@@ -21,6 +26,7 @@ public sealed class Coordinator : IDisposable
         this.secrets = secrets;
         this.agent = agent;
         projects = store.Load();
+        appearance = store.LoadAppearance();
         if (projects.Count == 0)
         {
             var sample = new Project { Name = "我的第一个项目", Team = Team.Sample() };
@@ -44,9 +50,11 @@ public sealed class Coordinator : IDisposable
         }
     }
 
-    private void Emit(string? notice = null, string? error = null, string? project = null, string? goal = null)
+    private void Emit(string? notice = null, string? error = null, string? project = null, string? goal = null,
+        bool probed = false, Connection? connection = null)
     {
-        updates.Writer.TryWrite(Write(new Reply(projects, notice, error, project, goal)));
+        updates.Writer.TryWrite(Write(new Reply(projects, notice, error, project, goal,
+            Appearance: appearance, Programs: programs, Probed: probed, CanInstall: canInstall, Connection: connection)));
     }
 
     public void Execute(string message)
@@ -62,7 +70,21 @@ public sealed class Coordinator : IDisposable
 
     private void Handle(Request r)
     {
-        if (r.Action == "init") { Emit(); return; }
+        if (r.Action is "init" or "probe")
+        {
+            programs = CliProgram.Detect();
+            canInstall = CliProgram.CanInstall;
+            Emit(r.Action == "probe" ? "已重新检测本机命令行工具。" : null, probed: r.Action == "probe");
+            return;
+        }
+        if (r.Action == "appearance")
+        {
+            var value = r.Appearance ?? throw new InvalidDataException("缺少外观设置。");
+            store.SaveAppearance(value);
+            appearance = value;
+            Emit("已保存外观。");
+            return;
+        }
         if (r.Action == "create")
         {
             Check(r.Text.Trim().Length is > 0 and <= 50, "项目名称限 1–50 字。");
@@ -76,11 +98,26 @@ public sealed class Coordinator : IDisposable
         }
 
         var p = projects.FirstOrDefault(x => x.Id == r.ProjectId) ?? throw new InvalidDataException("找不到项目。");
+        if (r.Action is "connect" or "install" or "login")
+        {
+            Check(connecting == null, "请等待上一次连接操作结束。");
+            Check(r.Service is Provider.DeepSeekHarness or Provider.WorkBuddy, "未知服务。");
+            Check(r.Key.Length <= 2048 && !r.Key.Any(char.IsControl) && r.Model.Length <= 150 &&
+                !r.Model.StartsWith('-') && !r.Model.Any(char.IsControl), "请检查模型和密钥格式。");
+            var service = r.Service!.Value;
+            var key = service == Provider.DeepSeekHarness && r.Action == "connect" ?
+                (r.Key.Trim() == "" ? secrets.Load(p.Id, DshSecret) : r.Key.Trim()) : "";
+            var lease = connecting = new CancellationTokenSource(TimeSpan.FromMinutes(r.Action == "connect" ? 2 : 5));
+            _ = Task.Run(() => Connect(p, service, r.Action, r.Model, key, lease));
+            return;
+        }
+        if (r.Action == "cancelConnect") { connecting?.Cancel(); return; }
         if (r.Action == "delete")
         {
             Check(r.Text == p.Name && projects.Count > 1, "请核对项目名并至少保留一个项目。");
             Check(!p.Goals.SelectMany(g => g.Jobs).Any(running.ContainsKey), "请先停止该项目正在运行的任务。");
             secrets.Save(p.Id, p.ApiBase, "");
+            secrets.Save(p.Id, DshSecret, "");
             store.Delete(p.Id);
             projects.Remove(p);
             Emit("已移除本地项目。", project: projects[0].Id);
@@ -93,15 +130,22 @@ public sealed class Coordinator : IDisposable
             p.Team = team;
             store.Save(p);
             Emit("团队已保存，后续目标将采用新配置。");
+            Schedule();
             return;
         }
         if (r.Action == "settings")
         {
+            Check(connecting == null, "请等待连接操作结束后再修改权限。");
             var endpoint = ModelAgent.Normalize(r.ApiBase);
             Check(r.Allowed != null, "请指定授权。");
             if (r.Key != "" && r.Allowed!.Contains(Provider.Api)) secrets.Save(p.Id, endpoint, r.Key.Trim());
             if (p.ApiBase != endpoint || !r.Allowed!.Contains(Provider.Api))
                 secrets.Save(p.Id, p.ApiBase, "");
+            if (!r.Allowed!.Contains(Provider.DeepSeekHarness))
+            {
+                secrets.Save(p.Id, DshSecret, "");
+                p.HasDshKey = false;
+            }
             p.ApiBase = endpoint;
             p.Allowed = r.Allowed!.Distinct().ToArray();
             foreach (var g in p.Goals)
@@ -125,17 +169,23 @@ public sealed class Coordinator : IDisposable
             Check(r.Text.Trim().Length is > 0 and <= 1000 && r.Criteria.Length <= 2000 &&
                 r.Brief.Length <= 12000, "请填写目标，资料片段最多 12000 字。");
             var goal = new Goal { Title = r.Text.Trim(), Criteria = r.Criteria.Trim(), Brief = r.Brief,
-                Team = p.Team, ApiBase = p.ApiBase };
-            if (!string.IsNullOrWhiteSpace(r.Brief) && p.Team.Members.Any(a => a.ReadBrief))
+                Team = p.Team, ApiBase = p.ApiBase, Group = r.Group };
+            var workers = p.Team.Members.Where(x => string.IsNullOrEmpty(r.Group) || x.Group == r.Group).ToArray();
+            Check(workers.Length > 0, "指定小组没有成员，请重新选择。");
+            var participants = workers.Concat(workers.Where(m => m.Reviewer != "").Select(m => p.Team.Get(m.Reviewer)))
+                .Append(p.Team.Get(p.Team.Lead)).Distinct().ToArray();
+            if (!string.IsNullOrWhiteSpace(r.Brief) && participants.Any(a => a.ReadBrief))
             {
                 Check(p.Team.Get(p.Team.Lead).ReadBrief,
                     "部分成果含资料片段，负责人无法汇总。请调整资料权限或移除片段。");
-                foreach (var actor in p.Team.Members.Where(x => x.ReadBrief && x.Reviewer != ""))
+                foreach (var actor in workers.Where(x => x.ReadBrief && x.Reviewer != ""))
                     Check(p.Team.Get(actor.Reviewer).ReadBrief, $"请为「{actor.Name}」选择有资料权限的复核人。");
             }
-            foreach (var actor in p.Team.Members)
+            foreach (var actor in participants)
                 Check(Authorized(p, goal, actor), $"请先在项目设置中授权「{actor.Provider}」。");
-            goal.Add(Step.Plan, p.Team.Lead, "拆解目标与分配任务", r.Text);
+            if (r.Group == null) goal.Add(Step.Plan, p.Team.Lead, "拆解目标与分配任务", r.Text);
+            else Planning.Assign(goal, new Plan(workers.Select(m => new Assignment(m.Name, m.Focus,
+                $"请按「{m.Focus}」要求独立完成目标，写出你的分析、依据和建议。", [])).ToArray()));
             p.Goals.Insert(0, goal);
             store.Save(p);
             Emit(project: p.Id, goal: goal.Id);
@@ -151,9 +201,12 @@ public sealed class Coordinator : IDisposable
                 var to = current.Team.Get(string.IsNullOrWhiteSpace(r.Target) ? current.Team.Lead : r.Target);
                 Check(r.Text.Trim().Length is > 0 and <= 3000, "请输入消息。");
                 Check(Authorized(p, current, to), "该成员的服务未获授权，或项目地址已变更。");
-                var previous = current.Jobs.LastOrDefault(j => j.Owner == to.Name &&
-                    j.State == Phase.Done && j.Step != Step.Plan);
-                current.Add(Step.Chat, to.Name, "群聊提问", r.Text.Trim(), previous == null ? [] : [previous.Id]);
+                // Scope memory to this member and goal, even when several members share a CLI.
+                var previous = current.Jobs.Where(j => j.Owner == to.Name && j.State == Phase.Done);
+                var context = previous.Where(j => j.Step != Step.Plan && j.Step != Step.Chat).TakeLast(1)
+                    .Concat(previous.Where(j => j.Step == Step.Chat).TakeLast(5))
+                    .OrderBy(j => j.Id).Select(j => j.Id).ToArray();
+                current.Add(Step.Chat, to.Name, "群聊提问", r.Text.Trim(), context);
                 break;
             case "pause": current.Paused = true; break;
             case "resume": current.Paused = false; break;
@@ -193,6 +246,58 @@ public sealed class Coordinator : IDisposable
         m.Provider == Provider.Demo || (p.Allowed.Contains(m.Provider) &&
             (m.Provider != Provider.Api || g.ApiBase == p.ApiBase));
 
+    private async Task Connect(Project p, Provider service, string action, string model, string key, CancellationTokenSource lease)
+    {
+        string? error = null;
+        try
+        {
+            if (action == "connect")
+            {
+                // No project name, member profile, chat history or attachments in the probe.
+                const string prompt = "请只回答 OK。";
+                var m = new Member("测试", "", "", service, model, false, "");
+                var call = new Call(m, new Team("测试", m.Name, [m]), Step.Chat, prompt, prompt, prompt, "", key);
+                var answer = await agent.Invoke(call, lease.Token);
+                Check(!string.IsNullOrWhiteSpace(answer), "服务返回空回复，请检查登录和模型。");
+            }
+            else await CliProgram.Setup(service, action == "login", lease.Token);
+        }
+        catch (InvalidDataException ex) { error = ex.Message; }
+        catch (OperationCanceledException) { error = "操作已取消或超时。"; }
+        catch (Exception) { error = "连接失败，请检查 Node.js 版本、网络及登录状态。"; }
+        lock (gate)
+        {
+            if (lease.IsCancellationRequested) error = "操作已取消或超时。";
+            lease.Dispose();
+            connecting = null;
+            if (disposed || !projects.Contains(p)) return;
+            programs = CliProgram.Detect();
+            canInstall = CliProgram.CanInstall;
+            if (error == null && action == "connect")
+            {
+                var before = p.Allowed;
+                try
+                {
+                    if (service == Provider.DeepSeekHarness && key != "")
+                    {
+                        secrets.Save(p.Id, DshSecret, key);
+                        p.HasDshKey = true;
+                    }
+                    p.Allowed = [.. before.Append(service).Distinct()];
+                    store.Save(p);
+                }
+                catch (Exception) { p.Allowed = before; error = "连接成功，项目授权保存失败。"; }
+            }
+            var message = error ?? (action switch
+            {
+                "login" => "已完成登录，可以测试连接。",
+                "install" => "安装完成，可以测试连接。",
+                _ => "连接成功，已为本项目授权。"
+            });
+            Emit(connection: new Connection(p.Id, service, action, message, error == null));
+        }
+    }
+
     private void Stop(Job j, string reason)
     {
         if (running.Remove(j, out var lease)) lease.Cancel();
@@ -206,41 +311,57 @@ public sealed class Coordinator : IDisposable
         foreach (var p in projects)
         {
             var active = p.Goals.Sum(g => g.Jobs.Count(running.ContainsKey));
+            bool changed = false;
+            var pending = new List<(Goal Goal, Job Job, Call Call)>();
             foreach (var g in p.Goals.Where(x => !x.Paused))
             foreach (var job in g.Jobs.Where(j => j.State == Phase.Queued)
                 .OrderByDescending(j => j.Step == Step.Chat))
             {
-                if (active >= 2) break;
+                if (active >= p.Team.Parallelism) break;
                 if (job.Depends.Any(id => g.Jobs[id - 1].State != Phase.Done)) continue;
+                changed = true;
                 var m = g.Team.Get(job.Owner);
                 if (!Authorized(p, g, m))
                 {
                     Stop(job, "服务未授权或已切换地址。");
-                    store.Save(p);
-                    Emit();
                     continue;
                 }
                 try
                 {
                     var input = Planning.Input(g, job, m);
-                    var key = m.Provider == Provider.Api ? secrets.Load(p.Id, g.ApiBase) : "";
+                    var key = m.Provider switch
+                    {
+                        Provider.Api => secrets.Load(p.Id, g.ApiBase),
+                        Provider.DeepSeekHarness => secrets.Load(p.Id, DshSecret),
+                        _ => ""
+                    };
                     var call = new Call(m, g.Team, job.Step, g.Title, job.Input, input, g.ApiBase, key);
                     job.State = Phase.Running;
                     job.Attempt++;
-                    store.Save(p);
-                    var lease = new CancellationTokenSource(TimeSpan.FromMinutes(5));
-                    running.Add(job, lease);
+                    pending.Add((g, job, call));
                     active++;
-                    _ = Task.Run(() => Run(p, g, job, call, lease));
                 }
                 catch (InvalidDataException err)
                 {
                     job.State = Phase.Failed;
                     job.Error = err.Message;
-                    store.Save(p);
                 }
-                Emit();
             }
+            if (!changed) continue;
+            // Persist all newly leased jobs together before making external calls.
+            try { store.Save(p); }
+            catch
+            {
+                foreach (var (_, job, _) in pending) { job.State = Phase.Queued; job.Attempt--; }
+                throw;
+            }
+            foreach (var (g, job, call) in pending)
+            {
+                var lease = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+                running.Add(job, lease);
+                _ = Task.Run(() => Run(p, g, job, call, lease));
+            }
+            Emit();
         }
     }
 
@@ -287,6 +408,7 @@ public sealed class Coordinator : IDisposable
         lock (gate)
         {
             disposed = true;
+            connecting?.Cancel();
             foreach (var lease in running.Values) lease.Cancel();
             updates.Writer.TryComplete();
         }

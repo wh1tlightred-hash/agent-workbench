@@ -15,6 +15,7 @@ try
         return;
     }
     CheckOffice(dir.FullName);
+    await CheckTeams(Path.Combine(dir.FullName,"teams.sqlite"), secrets);
     var team = Team.Sample();
     var bad = team with { Members = [team.Members[0], team.Members[0]] };
     Reject(bad.Validate);
@@ -92,6 +93,61 @@ try
     Console.WriteLine("PASS 本地 HTTP 模型端点、鉴权和响应解析");
 }
 finally { dir.Delete(true); }
+
+static async Task CheckTeams(string path, ISecrets keys)
+{
+    var old = Read<Team>("""
+        {"name":"项目","lead":"原成员","members":[{"name":"原成员","role":"","prompt":"",
+        "provider":"demo","model":"","readBrief":false,"reviewer":""}]}
+        """);
+    old.Validate();
+    Check(old.Parallelism == 2 && old.Members.Single().Group == "", "backward compatibility");
+    var members = Enumerable.Range(1,64).Select(i => old.Members[0] with
+        { Name = $"成员{i:D2}", Group = i <= 32 ? "甲组" : "乙组", Role = i == 1 ? null : "" }).ToArray();
+    var team = new Team("大团队", "成员01", members) { Parallelism = 4 };
+    team.Validate();
+    Reject((team with { Parallelism = 9 }).Validate);
+    Reject((team with { Members = [..members, members[0] with {Name="成员65"}] }).Validate);
+    var look = new Appearance("dark","#CFE4FA",72,"#007aff","light");
+    var agent = new GroupAgent();
+    using (var db = new Store(path))
+    using (var host = new Coordinator(db, keys, agent))
+    {
+        var first = await Send(host,new("init"));
+        Check(IslandState.From(first.Projects).Goal == null, "idle island");
+        var pid = first.Projects[0].Id;
+        var invalid = await Send(host,new("appearance", Appearance:look with { Background="bad" }));
+        Check(invalid.Error != null && invalid.Appearance == new Appearance(), "reject invalid theme");
+        var saved = await Send(host,new("appearance", Appearance:look));
+        Check(saved.Appearance == look,"appearance");
+        await Send(host,new("team",pid,Team:team));
+        var noGroup = await Send(host,new("goal",pid,Text:"test",Group:"丙组"));
+        Check(noGroup.Error != null && noGroup.Projects.First().Goals.Count == 0,"unknown group");
+        var reply = await Send(host,new("goal",pid,Text:"test",Group:""));
+        await agent.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var island = IslandState.From(db.Load());
+        Check(island.Goal == reply.FocusGoal && island.Running == 4 && island.Status == "执行中", "active island");
+        agent.Release.TrySetResult();
+        var done = await Until(host,g => g.Result?.State == Phase.Done);
+        Check(done.Jobs.Count == 65 && done.Jobs.Count(x=>x.Step==Step.Work)==64, "all members");
+        Check(agent.Peak==4 && agent.Count==64, "concurrency limit");
+        Check(done.Result!.Output=="64" && done.Jobs[0].Output.Length>500,"fair context excerpts keep originals");
+        island = IslandState.From(db.Load());
+        Check(island.Review == 1 && island.Fraction == 1 && island.Status == "待验收","review island");
+        foreach (var (name,question) in new[]{("成员02","A-note"),("成员03","B-note"),("成员02","followup")})
+        {
+            host.Execute(Write(new Request("chat",pid,done.Id,Text:question,Target:name)));
+            var chat = await Until(host,g=>g.Jobs.Last().Input==question && g.Jobs.Last().State==Phase.Done);
+            if(question=="followup")
+                Check(chat.Jobs.Last().Output.Contains("A-note") && !chat.Jobs.Last().Output.Contains("B-note"),"context isolation");
+        }
+    }
+    using (var db = new Store(path))
+    {
+        Check(db.LoadAppearance()==look && db.Load()[0].Team.Members.Length==64,"restore appearance and large team");
+    }
+    Console.WriteLine("PASS 旧版升级、外观持久化、64 人派工、并发上限、独立对话与悬浮窗状态");
+}
 
 static void Reject(Action fn)
 {
@@ -207,5 +263,33 @@ class Stub : IAgent
                 return "ok";
             default: return call.Context;
         }
+    }
+}
+
+class GroupAgent : IAgent
+{
+    public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int active;
+    public int Peak, Count;
+    public async Task<string> Invoke(Call call, CancellationToken ct)
+    {
+        if(call.Step == Step.Chat)return call.Context;
+        if(call.Step == Step.Summary)
+        {
+            using var doc=System.Text.Json.JsonDocument.Parse(call.Context);
+            var entries=doc.RootElement.GetProperty("deliveries").EnumerateArray().Select(e=>e.GetString()!).ToArray();
+            Check(entries.Sum(s=>s.Length)<=30000 && entries.All(s=>s.Contains("节选")), "summary budget");
+            return entries.Length.ToString();
+        }
+        Check(call.Step==Step.Work,"unnecessary plan");
+        lock(this)
+        {
+            Peak=Math.Max(Peak,++active);
+            if(++Count==4)Started.TrySetResult();
+        }
+        await Release.Task.WaitAsync(ct);
+        lock(this)active--;
+        return call.Member.Name+new string('文',600);
     }
 }

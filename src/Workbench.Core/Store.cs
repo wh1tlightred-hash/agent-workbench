@@ -22,8 +22,25 @@ public sealed class Store : IDisposable
             PRAGMA synchronous=FULL;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, snapshot TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             """;
         init.ExecuteNonQuery();
+    }
+
+    public Appearance LoadAppearance()
+    {
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "SELECT value FROM preferences WHERE name='appearance'";
+        return cmd.ExecuteScalar() is string saved ? Wire.Read<Appearance>(saved) : new Appearance();
+    }
+
+    public void SaveAppearance(Appearance value)
+    {
+        value.Validate();
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = "INSERT OR REPLACE INTO preferences(name,value) VALUES('appearance',$value)";
+        cmd.Parameters.AddWithValue("$value", Wire.Write(value));
+        cmd.ExecuteNonQuery();
     }
 
     public List<Project> Load()

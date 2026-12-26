@@ -8,10 +8,11 @@ public static class Planning
         请根据目标和验收条件，为现有团队安排工作。只使用下列成员名。
         只返回 JSON 对象，不要代码块。格式示例
         {"tasks":[{"owner":"成员名","title":"任务标题","instruction":"具体交付要求","depends":[]}]}
-        生成 1 到 10 项任务，尽可能并行。depends 只填前面任务的序号（从 1 开始）。
+        按需生成 1 到 64 项任务，尽可能并行。depends 只填前面任务的序号（从 1 开始）。
         平台会自动添加复核和最终汇总。不要在任务分配中包含私有资料。
+        成员未指定职责时，可根据目标安排合适分工。
         团队成员
-        """ + "\n" + Wire.Write(team.Members.Select(m => new { m.Name, m.Role }));
+        """ + "\n" + Wire.Write(team.Members.Select(m => new { m.Name, m.Role, m.Group }));
 
     public static string Expand(Goal g, string output)
     {
@@ -21,7 +22,12 @@ public static class Planning
         Plan plan;
         try { plan = Wire.Read<Plan>(raw); }
         catch (JsonException) { throw new InvalidDataException("负责人没有返回规定的 JSON 计划，请检查模型设置并重试。"); }
-        Wire.Check(plan.Tasks is { Length: >= 1 and <= 10 }, "计划须包含 1–10 个任务。");
+        return Assign(g, plan);
+    }
+
+    internal static string Assign(Goal g, Plan plan)
+    {
+        Wire.Check(plan.Tasks is { Length: >= 1 and <= Team.Capacity }, "计划须包含 1–64 个任务。");
         // Validate every assignment before changing the queue. A forward reference would allow a cycle.
         for (int i = 0; i < plan.Tasks.Length; i++)
         {
@@ -50,18 +56,32 @@ public static class Planning
     public static string Input(Goal g, Job job, Member actor)
     {
         var selected = new List<string>();
-        int remaining = 30000;
+        const int budget = 30000;
+        var visited = new HashSet<int>();
         foreach (var dep in job.Depends)
         {
             var previous = g.Jobs[dep - 1];
             // A result derived from restricted notes retains the same restriction through all handoffs.
-            if (!actor.ReadBrief && g.Brief != "" && Tainted(g, previous))
+            if (!actor.ReadBrief && g.Brief != "" && Tainted(g, previous, visited))
                 throw new InvalidDataException($"「{actor.Name}」无权接收含项目资料的上游成果。请调整权限后新建目标。");
-            var text = $"#{dep} {previous.Title}（{previous.Owner}）\n{previous.Output}";
-            if (text.Length > remaining)
-                throw new InvalidDataException("上游成果超出单次上下文上限，请拆分目标。");
-            remaining -= text.Length;
+            var title = previous.Step == Step.Chat ? previous.Input : previous.Title;
+            var text = $"#{dep} {title}（{previous.Owner}）\n{previous.Output}";
             selected.Add(text);
+        }
+        // Allocate the remaining space across long answers after keeping short answers intact.
+        var remaining = budget;
+        var count = selected.Count;
+        foreach (var index in Enumerable.Range(0, count).OrderBy(i => selected[i].Length))
+        {
+            int limit = remaining / count--;
+            if (selected[index].Length > limit)
+            {
+                const string suffix = "\n[节选，完整内容见原任务]";
+                int end = limit - suffix.Length;
+                if (char.IsHighSurrogate(selected[index][end-1])) end--;
+                selected[index] = selected[index][..end] + suffix;
+            }
+            remaining -= selected[index].Length;
         }
         return Wire.Write(new
         {
@@ -73,6 +93,16 @@ public static class Planning
         });
     }
 
-    private static bool Tainted(Goal g, Job j) =>
-        g.Team.Get(j.Owner).ReadBrief || j.Depends.Any(id => Tainted(g, g.Jobs[id - 1]));
+    private static bool Tainted(Goal g, Job j, HashSet<int> visited)
+    {
+        var todo = new Stack<Job>();
+        todo.Push(j);
+        while (todo.TryPop(out var current))
+        {
+            if (!visited.Add(current.Id)) continue;
+            if (g.Team.Get(current.Owner).ReadBrief) return true;
+            foreach (int id in current.Depends) todo.Push(g.Jobs[id - 1]);
+        }
+        return false;
+    }
 }

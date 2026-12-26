@@ -7,6 +7,7 @@ public static class Wire
 {
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.Create(System.Text.Unicode.UnicodeRanges.All),
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, false) }
     };
 
@@ -20,30 +21,52 @@ public static class Wire
     }
 }
 
-public enum Provider { Demo, Codex, Claude, Api }
+public enum Provider { Demo, Codex, Claude, Api, WorkBuddy, DeepSeekHarness }
 public enum Step { Plan, Work, Review, Summary, Chat, Revision }
 public enum Phase { Queued, Running, Done, Failed, Stopped }
-public record Member(string Name, string Role, string Prompt, Provider Provider, string Model,
-    bool ReadBrief, string Reviewer);
+public record Member(string Name, string? Role, string Prompt, Provider Provider, string Model,
+    bool ReadBrief, string Reviewer)
+{
+    public string Group { get; init; } = "";
+    [JsonIgnore] public string Focus => string.IsNullOrWhiteSpace(Role) ? "自主分析" : Role;
+}
+
+public record Appearance(string Mode = "system", string Background = "#e3eaf4", int Tint = 35,
+    string Accent = "#007aff", string Island = "follow")
+{
+    public void Validate()
+    {
+        static bool Color(string value) => value is { Length: 7 } && value[0] == '#' && value.Skip(1).All(Uri.IsHexDigit);
+        Wire.Check(Mode is "light" or "dark" or "system" && Island is "light" or "dark" or "follow" &&
+            Color(Background) && Color(Accent) &&
+            Tint is >= 0 and <= 100, "请检查外观模式和颜色。");
+    }
+}
 
 public record Team(string Name, string Lead, Member[] Members)
 {
+    public const int Capacity = 64;
+    public int Parallelism { get; init; } = 2;
     public Member Get(string name) => Members.FirstOrDefault(x => x.Name == name)
         ?? throw new InvalidDataException($"找不到成员「{name}」。");
 
     public void Validate()
     {
         Wire.Check(!string.IsNullOrWhiteSpace(Name) && Name.Length <= 40, "请填写团队名称。");
-        Wire.Check(Members.Length is >= 1 and <= 12, "每支团队需要 1 到 12 名成员。");
+        Wire.Check(Members.Length is >= 1 and <= Capacity, $"每支团队需要 1 到 {Capacity} 名成员。");
+        Wire.Check(Parallelism is >= 1 and <= 8, "项目并发任务数须为 1–8。");
         Wire.Check(Members.Select(a => a.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() ==
             Members.Length, "成员名称不能重复。");
         Get(Lead);
         foreach (var m in Members)
         {
+            Wire.Check(m.Group.Length <= 24 && m.Group == m.Group.Trim() && !m.Group.Any(char.IsControl),
+                "小组名称限 24 字，首尾不能有空格。");
+            Wire.Check(Enum.IsDefined(m.Provider), "未知的 Agent。");
             Wire.Check(m.Name.Length is > 0 and <= 20 && !m.Name.Any(c => char.IsWhiteSpace(c) || c == '@'),
                 "成员名限 1–20 字，不能包含空格或 @。");
-            Wire.Check(!string.IsNullOrWhiteSpace(m.Role) && m.Role.Length <= 100 && m.Prompt.Length <= 3000,
-                "请填写职责，提示词最多 3000 字。");
+            Wire.Check(m.Role is not { Length: > 100 } && m.Prompt.Length <= 3000,
+                "职责最多 100 字，提示词最多 3000 字。");
             Wire.Check(m.Model.Length <= 150 && !m.Model.StartsWith('-') && !m.Model.Any(char.IsControl),
                 "模型名称无效。");
             Wire.Check(m.Provider != Provider.Api || !string.IsNullOrWhiteSpace(m.Model), "使用 API 时请指定模型。");
@@ -68,6 +91,7 @@ public sealed class Project
     public required string Name { get; set; }
     public required Team Team { get; set; }
     public Provider[] Allowed { get; set; } = [];
+    public bool HasDshKey { get; set; }
     public string ApiBase { get; set; } = "https://api.openai.com/v1";
     public List<Goal> Goals { get; init; } = [];
 }
@@ -80,6 +104,8 @@ public sealed class Goal
     public required string Brief { get; init; }
     public required Team Team { get; init; }
     public required string ApiBase { get; init; }
+    // null delegates to the lead, "" targets everyone, any other value names a group.
+    public string? Group { get; init; }
     public bool Paused { get; set; }
     public bool Accepted { get; set; }
     public List<Job> Jobs { get; init; } = [];
@@ -114,6 +140,10 @@ public record Assignment(string Owner, string Title, string Instruction, int[] D
 public record Plan(Assignment[] Tasks);
 public record Request(string Action, string? ProjectId = null, string? GoalId = null, int JobId = 0,
     string Text = "", string Criteria = "", string Brief = "", string Target = "",
-    Team? Team = null, Provider[]? Allowed = null, string ApiBase = "", string Key = "");
+    Team? Team = null, Provider[]? Allowed = null, string ApiBase = "", string Key = "",
+    Appearance? Appearance = null, string? Group = null, Provider? Service = null, string Model = "");
+public record Connection(string Project, Provider Service, string Action, string Message, bool Success);
 public record Reply(List<Project> Projects, string? Notice = null, string? Error = null,
-    string? FocusProject = null, string? FocusGoal = null, bool KeySaved = false);
+    string? FocusProject = null, string? FocusGoal = null, bool KeySaved = false,
+    Appearance? Appearance = null, Dictionary<Provider,bool>? Programs = null, bool Probed = false,
+    bool CanInstall = false, Connection? Connection = null);
