@@ -5,8 +5,6 @@ using System.IO;
 using System.Reflection;
 using System.Text.Json;
 using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Input;
 using System.Windows.Media;
 using Workbench.Core;
 using Forms = System.Windows.Forms;
@@ -86,6 +84,7 @@ internal sealed class Shell : Window
             core.PermissionRequested += (_, ev) => ev.State = CoreWebView2PermissionState.Deny;
             core.WebMessageReceived += FromPage;
             core.NavigateToString(Asset("index.html").Replace("/*STYLE*/", Asset("app.css"))
+                .Replace("/*APPEARANCE*/", Asset("appearance.js"))
                 .Replace("/*APP*/", Asset("app.js").Replace("<!--LOGO-->", Asset("mark.svg"))));
             ready = true;
             await worker.Read(Update);
@@ -110,6 +109,18 @@ internal sealed class Shell : Window
             switch (message.RootElement.GetProperty("action").GetString())
             {
                 case "island": island.Toggle(); break;
+                case "openNode":
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                        "https://nodejs.org/zh-cn/download") { UseShellExecute = true });
+                    break;
+                case "windowTheme":
+                    int dark = message.RootElement.GetProperty("dark").GetBoolean() ? 1 : 0;
+                    var accent = message.RootElement.GetProperty("accent").GetString()!;
+                    island.SetTheme(message.RootElement.GetProperty("islandDark").GetBoolean(),
+                        (Color)ColorConverter.ConvertFromString(accent));
+                    DwmSetWindowAttribute(new System.Windows.Interop.WindowInteropHelper(this).Handle,
+                        20, ref dark, sizeof(int));
+                    break;
                 case "quit": Quit(); break;
                 case "import": await Import(message.RootElement.GetProperty("projectId").GetString()); break;
                 case "actions":
@@ -126,6 +137,9 @@ internal sealed class Shell : Window
         catch (InvalidDataException ex) { if (!quitting) MessageBox.Show(ex.Message, Title); }
         catch (Exception) { if (!quitting) MessageBox.Show("操作未完成，请检查文件格式、占用和访问权限。", Title); }
     }
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
     private async Task Import(string? project)
     {
@@ -198,71 +212,4 @@ internal sealed class Shell : Window
     }
 
     private void Quit() { quitting = true; Close(); }
-}
-
-internal sealed class Island : Window
-{
-    private readonly TextBlock info = new() { FontSize = 13, FontWeight = FontWeights.SemiBold,
-        Foreground = Brushes.White, VerticalAlignment = VerticalAlignment.Center };
-    private readonly Action<string?, string?> open;
-    private string? project, goal;
-    private Point? origin;
-    public Island(Action<string?, string?> onOpen)
-    {
-        open = onOpen;
-        WindowStyle = WindowStyle.None;
-        Background = Brushes.Transparent;
-        AllowsTransparency = true;
-        Topmost = true;
-        ResizeMode = ResizeMode.NoResize;
-        ShowInTaskbar = false;
-        ShowActivated = false;
-        SizeToContent = SizeToContent.WidthAndHeight;
-        Left = Math.Max(0, SystemParameters.WorkArea.Width / 2 - 110);
-        Top = 12;
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        row.Children.Add(info);
-        var close = new TextBlock { Text = "×", Cursor = Cursors.Hand,
-            Foreground = Brushes.LightGray, Margin = new Thickness(18,0,0,0), FontSize = 16 };
-        close.MouseLeftButtonDown += (_, e) => { e.Handled = true; Hide(); };
-        row.Children.Add(close);
-        Content = new Border { Background = new SolidColorBrush(Color.FromRgb(31,34,46)),
-            Padding = new Thickness(18,10,15,10), CornerRadius = new CornerRadius(24), Child = row };
-        MouseLeftButtonDown += (_, e) => { origin = e.GetPosition(this); CaptureMouse(); };
-        MouseMove += (_, e) =>
-        {
-            if (origin is not { } start || e.LeftButton != MouseButtonState.Pressed ||
-                (start - e.GetPosition(this)).Length < 4) return;
-            origin = null;
-            ReleaseMouseCapture();
-            DragMove();
-        };
-        MouseLeftButtonUp += (_, _) =>
-        {
-            if (origin == null) return;
-            origin = null;
-            ReleaseMouseCapture();
-            open(project, goal);
-        };
-    }
-
-    public void Toggle() { if (IsVisible) Hide(); else Show(); }
-
-    public void Update(List<Project> projects)
-    {
-        var goals = projects.SelectMany(p => p.Goals.Select(g => new { p, g })).ToList();
-        var jobs = goals.SelectMany(x => x.g.Jobs).ToList();
-        int running = jobs.Count(j => j.State == Phase.Running);
-        int review = goals.Count(x => !x.g.Accepted && x.g.Result?.State == Phase.Done);
-        int failed = jobs.Count(j => j.State is Phase.Failed or Phase.Stopped);
-        var top = goals.OrderByDescending(x => x.g.Jobs.Any(j => j.State == Phase.Failed))
-            .ThenByDescending(x => !x.g.Accepted && x.g.Result?.State == Phase.Done)
-            .ThenByDescending(x => x.g.Jobs.Any(j => j.State == Phase.Running))
-            .FirstOrDefault();
-        project = top?.p.Id;
-        goal = top?.g.Id;
-        info.Text = $"◈   {running} 执行中     {review} 待验收" + (failed > 0 ? $"     {failed} 需处理" : "");
-        info.Foreground = failed > 0 || review > 0 ? Brushes.PeachPuff : Brushes.White;
-        ToolTip = top?.g.Title ?? "打开工作台";
-    }
 }
