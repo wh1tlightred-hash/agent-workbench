@@ -147,7 +147,8 @@ public sealed class ModelAgent : IAgent
             Step.Review => string.Join("\n", outputs) + "\n\n复核提示：提交验收前需补充可核查的证据。",
             Step.Revision => string.Join("\n", outputs) + $"\n\n本轮待落实的修改：{c.Request}",
             Step.Summary => $"目标：{c.Goal}\n验收条件：{input.RootElement.GetProperty("acceptance").GetString()}\n\n" +
-                string.Join("\n\n", outputs) + "\n\n下一步：请确认交付范围，分配负责人并补齐缺失材料。",
+                string.Join("\n\n", outputs) + "\n\n下一步：请确认交付范围，分配负责人并补齐缺失材料。" +
+                "\n\n|事项|负责人|截止日期|状态|依据|\n|---|---|---|---|---|\n|核对交付范围|待确认|待确认|未开始|演示模板|",
             _ => $"已收到关于「{c.Goal}」的提问：{c.Request}\n这是本地流程演示。切换到真实模型后可获得分析答复。"
         };
         return "【演示 · 固定模板】\n" + content;

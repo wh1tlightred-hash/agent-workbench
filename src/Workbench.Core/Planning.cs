@@ -66,7 +66,8 @@ public static class Planning
         return Wire.Write(new
         {
             goal = g.Title, acceptance = g.Criteria,
-            request = job.Step == Step.Plan ? Prompt(g.Team) : job.Input,
+            request = job.Step == Step.Plan ? Prompt(g.Team) : job.Input +
+                (job.Step is Step.Summary or Step.Revision ? "\n" + Deliverables.Format : "\n引用资料请标注 [S编号]。"),
             references = actor.ReadBrief && job.Step != Step.Plan ? g.Brief : "",
             deliveries = selected
         });

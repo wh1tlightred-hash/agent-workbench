@@ -99,7 +99,7 @@ public sealed class Coordinator : IDisposable
         {
             var endpoint = ModelAgent.Normalize(r.ApiBase);
             Check(r.Allowed != null, "请指定授权。");
-            if (r.Key != "") secrets.Save(p.Id, endpoint, r.Key.Trim());
+            if (r.Key != "" && r.Allowed!.Contains(Provider.Api)) secrets.Save(p.Id, endpoint, r.Key.Trim());
             if (p.ApiBase != endpoint || !r.Allowed!.Contains(Provider.Api))
                 secrets.Save(p.Id, p.ApiBase, "");
             p.ApiBase = endpoint;
@@ -126,6 +126,13 @@ public sealed class Coordinator : IDisposable
                 r.Brief.Length <= 12000, "请填写目标，资料片段最多 12000 字。");
             var goal = new Goal { Title = r.Text.Trim(), Criteria = r.Criteria.Trim(), Brief = r.Brief,
                 Team = p.Team, ApiBase = p.ApiBase };
+            if (!string.IsNullOrWhiteSpace(r.Brief) && p.Team.Members.Any(a => a.ReadBrief))
+            {
+                Check(p.Team.Get(p.Team.Lead).ReadBrief,
+                    "部分成果含资料片段，负责人无法汇总。请调整资料权限或移除片段。");
+                foreach (var actor in p.Team.Members.Where(x => x.ReadBrief && x.Reviewer != ""))
+                    Check(p.Team.Get(actor.Reviewer).ReadBrief, $"请为「{actor.Name}」选择有资料权限的复核人。");
+            }
             foreach (var actor in p.Team.Members)
                 Check(Authorized(p, goal, actor), $"请先在项目设置中授权「{actor.Provider}」。");
             goal.Add(Step.Plan, p.Team.Lead, "拆解目标与分配任务", r.Text);

@@ -68,12 +68,15 @@ function navigate(page, id, g, forced=false) {
   if(!forced && (dirty||settingsEdited) && !confirm('离开会丢失尚未保存的设置，继续吗？'))return;
   if(id && id!==pid){pid=id;composer={text:'',criteria:'',brief:''};openField=''}
   if(g!==gid){chatDraft='';chatTarget=''}
-  gid=g; view=page;tab='board';dirty=false;settingsEdited=false;
+  $('#toast').className='';gid=g; view=page;tab='board';dirty=false;settingsEdited=false;
   if(page==='team'){editor=structuredClone(project().team);memberIndex=0}
   render(true);
   $('#content').scrollTop=0;
 }
 function update(data) {
+  if(data.saved){$('#modal').close();toast('已保存到本机');return}
+  if(data.actions){editRows(data.actions);return}
+  if(data.clips){if(data.project===pid && view==='home')selectClips(data.clips);return}
   if(data.openProject){navigate(data.openGoal?'goal':'home',data.openProject,data.openGoal);return}
   projects=data.projects;
   if(!project())pid=projects[0].id;
@@ -127,7 +130,7 @@ function home(){
       <textarea maxlength="1000" id="goalText" placeholder="描述一个目标，负责人会安排团队分工…" aria-label="目标描述">${esc(composer.text)}</textarea>
       <div id="extra" hidden><label></label><textarea id="extraText"></textarea></div>
       <div class="spread"><div class="row">
-        ${btn('brief','资料片段','paperclip','soft')}${btn('criteria','验收标准','flag','soft')}
+        ${btn('import','导入资料','paperclip','soft')}${btn('brief','片段','file','soft')}${btn('criteria','验收标准','flag','soft')}
       </div><div class="row"><kbd>Ctrl ↵</kbd>${btn('start','开始协作'+icon('arrow'),'','primary')}</div></div>
     </div></div>
     <div class="examples"><span>快速开始</span>${examples.map(([ic,title],i)=>btn('example',title,ic,'tiny',`data-i="${i}"`)).join('')}</div>
@@ -227,7 +230,7 @@ function showGoal(){
       ${jobs.map(j=>`<article class="job"><div class="spread"><div class="who">${face(t.members.findIndex(m=>m.name===j.owner),36)}
         <div><h3>${esc(j.title)}</h3><small>#${j.id}　${esc(j.owner)} · ${stepNames[j.step]}${j.depends.length?'　依赖 '+j.depends.map(n=>'#'+n).join('、'):''}</small></div></div>${jobButtons(j)}</div>
         ${j.error?`<p class="warning">${esc(j.error)}</p>`:''}
-        ${j.output?`<details data-key="j${j.id}"><summary>查看输出</summary><pre>${esc(j.output)}</pre></details>`:
+        ${j.output?`<details data-key="j${j.id}"><summary>查看输出</summary><pre>${cite(j.output)}</pre></details>`:
            `<p>${esc(j.input)}</p>`}</article>`).join('')}`:tab==='chat'?chatView(g):resultView(g,r)}
   </div>`;
   prev.innerHTML=html;
@@ -243,7 +246,7 @@ function chatView(g){
      ${j.step==='chat'?`<div class="mine">@${esc(j.owner)}　${esc(j.input)}</div>`:''}
      <div class="reply">${face(t.members.findIndex(m=>m.name===j.owner),34)}<div><div class="spread">
      <b>${esc(j.owner)}　<small>${stepNames[j.step]}</small></b>${j.state!=='done'?jobButtons(j):''}</div>
-     <pre>${esc(j.output||j.error||stateNames[j.state])}</pre></div></div>`).join('')||'<p class="empty">可以先向团队成员提问。</p>'}</div>
+     <pre>${cite(j.output||j.error||stateNames[j.state])}</pre></div></div>`).join('')||'<p class="empty">可以先向团队成员提问。</p>'}</div>
      <div class="chatBox"><select id="to" aria-label="提问给">${t.members.map(m=>opt(m.name,'@'+m.name,chatTarget||t.lead)).join('')}</select>
      <input id="chatText" value="${esc(chatDraft)}" maxlength="3000" placeholder="提问或输入 @成员名 消息">
      ${btn('chat','发送','up','primary')}</div>`;
@@ -251,18 +254,63 @@ function chatView(g){
 function resultView(g,r){
   if(!r)return '<div class="empty">负责人完成派工后，会在此汇总交付物。</div>';
   const history=g.jobs.filter(j=>['summary','revision'].includes(j.step)&&j!==r);
-  return `<article class="panel"><div class="spread"><h2>${esc(r.title)}　v${history.length+1}</h2>${r.state==='done'?btn('copy','复制','copy','outline'):jobButtons(r)}</div>
-    <pre>${esc(r.output||r.error||'等待所有前置任务完成。')}</pre>
+  return `<article class="panel"><div class="spread"><h2>${esc(r.title)}　v${history.length+1}</h2>${r.state==='done'?`<div class="row">${btn('word','Word','file','outline')}${btn('actions','Excel','file','outline')}${btn('copy','复制','copy','outline')}</div>`:jobButtons(r)}</div>
+    <pre>${cite(r.output||r.error||'等待所有前置任务完成。')}</pre>
     ${r.state==='done'?`<div class="actions">${g.accepted?pill(['accepted','已验收']):btn('revise','退回修订','edit','outline')+btn('accept','验收通过','check','primary')}</div>`:''}
     </article>${history.map((h,i)=>`<details data-key="v${i}"><summary>查看 v${i+1}</summary><pre>${esc(h.output)}</pre></details>`).join('')}`;
 }
 function dialog(title, body, confirmAction='',confirmLabel='确定'){
   const el=$('#modal');
-  el.innerHTML=`<div class="spread"><h2>${title}</h2>${btn('cancel','','close','flat','aria-label="关闭"')}</div>${body}
+  el.className='';el.innerHTML=`<div class="spread"><h2>${title}</h2>${btn('cancel','','close','flat','aria-label="关闭"')}</div>${body}
     ${confirmAction?`<div class="actions">${btn('cancel','取消','','outline')}${btn(confirmAction,confirmLabel,'','primary')}</div>`:''}`;
   if(!el.open)el.showModal();
   el.querySelector('input,textarea')?.focus();
 }
+let clips=[];
+function selectClips(rows){
+  clips=rows;
+  dialog('选择要提供的片段',`<p>当前仅在本机预览。选中的片段和文件名会加入目标，可在发送前修改。表格显示原值，PDF 请核对阅读顺序和漏页。</p>
+    <input id="clipFilter" placeholder="在 ${rows.length} 段资料中搜索">
+    <div class="clipList">${rows.map((x,i)=>`<label class="clip"><input type="checkbox" value="${i}"><div><b>${esc(x.place)}</b><pre>${esc(x.text)}</pre></div></label>`).join('')}</div>`,
+    'include','加入目标');
+  $('#modal').className='wide';
+  $('#clipFilter').oninput=()=>{
+    const q=$('#clipFilter').value.trim().toLowerCase();
+    document.querySelectorAll('.clip').forEach(el=>el.hidden=!el.textContent.toLowerCase().includes(q));
+  };
+}
+function includeClips(){
+  const selection=[...document.querySelectorAll('.clip input:checked')];
+  if(!selection.length)return;
+  let index=Math.max(0,...[...composer.brief.matchAll(/^\[S(\d{1,5})\]/gm)].map(m=>+m[1]));
+  const text=selection.map(el=>{
+    const clip=clips[Number(el.value)];
+    return '[S'+(++index)+'] '+clip.place+'\n'+clip.text;
+  }).join('\n\n');
+  const joined=[composer.brief,text].filter(Boolean).join('\n\n');
+  if(joined.length>12000){$('#clipFilter').placeholder='所选内容过长，请减少至 12000 字以内';alert('片段合计超过 12000 字，请减少选择。');return}
+  composer.brief=joined;
+  $('#modal').close();openField='brief';renderExtra();
+}
+function sources(){
+  const data=goal().brief.split(/(?=^\[S\d{1,5}\])/gm), entries={};
+  for(const s of data){const m=s.match(/^\[S(\d{1,5})\]/);if(m)entries[m[1]]=s}
+  return entries;
+}
+function cite(value){
+  const data=sources();
+  return esc(value).replace(/\[S(\d{1,5})\]/g,(token,id)=>data[id]?btn('source',token,'','ref',`data-id="${id}"`):token);
+}
+function rowHtml(row){
+  return `<div class="actionRow">${['事项','负责人','截止日期','状态','依据'].map((label,i)=>`<input maxlength="2000" placeholder="${label}" value="${esc(row[i])}">`).join('')}${btn('removeRow','','close','flat','title="移除该行"')}</div>`
+}
+function editRows(rows){
+  dialog('导出 Excel 行动清单',`<p>${rows.length?'请核对从交付成果中识别出的行动项，可直接修改。':'没有识别到标准行动表，请手动补充。'}</p>
+    <div id="actionRows">${(rows.length?rows:[[]]).map(rowHtml).join('')}</div>${btn('addRow','添加事项','plus','flat')}`,
+    'exportActions','另存为 Excel');
+  $('#modal').className='wide';
+}
+$('#modal').addEventListener('close',()=>{clips=[];$('#modal').innerHTML=''});
 document.addEventListener('input',e=>{
   const el=e.target, k=el.dataset.k;
   if(el.id==='goalText')composer.text=el.value;
@@ -345,6 +393,16 @@ document.addEventListener('click',e=>{
     }
     case 'cancel':modal.close();break;
     case 'newGoal':navigate('home',pid);$('#goalText')?.focus();break;
+    case 'import':case 'actions':case 'word':send(act);break;
+    case 'include':includeClips();break;
+    case 'source':dialog('原文快照 · S'+id,'<pre>'+esc(sources()[id])+'</pre>');break;
+    case 'addRow':$('#actionRows').insertAdjacentHTML('beforeend',rowHtml([]));break;
+    case 'removeRow':b.parentElement.remove();break;
+    case 'exportActions':{
+      const rows=[...document.querySelectorAll('.actionRow')].map(r=>[...r.querySelectorAll('input')].map(v=>v.value.trim())).filter(r=>r[0]);
+      if(!rows.length){alert('请至少填写一个事项。');break}
+      send('excel',{rows});break;
+    }
     case 'brief':case 'criteria':openField=act===openField?'':act;renderExtra();break;
     case 'example':
       composer.text=examples[i][2];composer.criteria=examples[i][3];

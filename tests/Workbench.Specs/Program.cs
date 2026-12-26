@@ -14,6 +14,7 @@ try
         await Worker.Serve(Console.OpenStandardInput(), Console.OpenStandardOutput(), path, secrets);
         return;
     }
+    CheckOffice(dir.FullName);
     var team = Team.Sample();
     var bad = team with { Members = [team.Members[0], team.Members[0]] };
     Reject(bad.Validate);
@@ -96,6 +97,43 @@ static void Reject(Action fn)
 {
     try { fn(); } catch (InvalidDataException) { return; }
     throw new Exception("Unexpectedly allowed");
+}
+
+static void CheckOffice(string dir)
+{
+    var pdf = Path.Combine(dir, "text.pdf");
+    var builder = new UglyToad.PdfPig.Writer.PdfDocumentBuilder();
+    var font = builder.AddStandard14Font(UglyToad.PdfPig.Fonts.Standard14Fonts.Standard14Font.Helvetica);
+    var page = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+    page.AddText("Evidence", 12, new UglyToad.PdfPig.Core.PdfPoint(25, 700), font);
+    File.WriteAllBytes(pdf, builder.Build());
+    var pdfClip = Materials.Preview(pdf).First();
+    Check(pdfClip.Place.EndsWith("第 1 页") && pdfClip.Text.Contains("Evidence"), "pdf");
+    var word = Path.Combine(dir,"review.docx");
+    var excel = Path.Combine(dir,"items.xlsx");
+    var raw = "项目提案 [S1]\n|事项|负责人|截止日期|状态|依据|\n|---|---|---|---|---|\n|=2+2|小陈|待确认|待审核|[S1]|";
+    using (var f = File.Create(word)) Deliverables.Word(f,"项目","中文",raw);
+    var rows = Deliverables.Actions(raw);
+    Check(rows.Count == 1 && rows[0][0] == "=2+2", "parse action");
+    using (var f = File.Create(excel)) Deliverables.Excel(f,rows);
+    var wordClips = Materials.Preview(word);
+    var xlsxClips = Materials.Preview(excel);
+    Check(wordClips.Any(x=>x.Text=="项目提案 [S1]" && x.Place.Contains("第 5 段")), "word position");
+    Check(xlsxClips.Count == 2 && xlsxClips[1].Text.Contains("B2=小陈") && xlsxClips[1].Text.Contains("A2==2+2"), "cells");
+    using var doc=DocumentFormat.OpenXml.Packaging.WordprocessingDocument.Open(word,false);
+    using var book=DocumentFormat.OpenXml.Packaging.SpreadsheetDocument.Open(excel,false);
+    var validator=new DocumentFormat.OpenXml.Validation.OpenXmlValidator();
+    foreach(var error in validator.Validate(doc).Concat(validator.Validate(book)))
+        throw new InvalidDataException(error.Description);
+    Check(!book.WorkbookPart!.WorksheetParts.First().Worksheet!
+        .Descendants<DocumentFormat.OpenXml.Spreadsheet.CellFormula>().Any(), "no formulas");
+    foreach (var ext in new[] {".csv",".txt",".md"})
+    {
+        var path=Path.Combine(dir,"示例"+ext);
+        File.WriteAllText(path,"示例\n\n第二条");
+        Check(Materials.Preview(path).Last().Place.EndsWith("第 3 行"), "line number");
+    }
+    Console.WriteLine("PASS 6 类资料位置、Office 结构验证、行动表解析与公式安全");
 }
 static async Task<Reply> Send(Coordinator c, Request req)
 {

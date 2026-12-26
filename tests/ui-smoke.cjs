@@ -46,8 +46,14 @@ mkdirSync(screenshots,{recursive:true});
     await act("settings");await visible("API 基础地址");await act("saveSettings");
     await visible("已更新本项目");
     await act("home");
-    await act("example");await act("brief");
-    await page.fill("#extraText",'<img onerror="alert(1)" src="x">');
+    await act("example");
+    await page.evaluate(()=>window.fromHost({data:{project:pid,clips:[
+      {place:"不共享.txt",text:"hidden"},
+      {place:"纪要.docx 第 3 段",text:'<img onerror="alert(1)" src="x">'}
+    ]}}));
+    await page.locator('.clip input').last().check();
+    await act("include");
+    assert.match(await page.inputValue("#extraText"),/^\[S1\] 纪要/);
     await act("start");
     await visible("梳理要点");await snap("progress");
     await tab("chat");

@@ -19,6 +19,7 @@ internal sealed class Shell : Window
     private readonly LocalWorker worker = new();
     private readonly Forms.NotifyIcon tray = new();
     private readonly Island island;
+    private Reply? latest;
     private bool quitting, ready, reminded;
     private static string Asset(string file)
     {
@@ -110,17 +111,69 @@ internal sealed class Shell : Window
             {
                 case "island": island.Toggle(); break;
                 case "quit": Quit(); break;
+                case "import": await Import(message.RootElement.GetProperty("projectId").GetString()); break;
+                case "actions":
+                    var result = FindGoal(message.RootElement)?.Result;
+                    if (result?.State == Phase.Done)
+                        web.CoreWebView2.PostWebMessageAsJson(Wire.Write(new { actions = Deliverables.Actions(result.Output) }));
+                    break;
+                case "word": Export(message.RootElement, false); break;
+                case "excel": Export(message.RootElement, true); break;
                 case "copy": Clipboard.SetText(message.RootElement.GetProperty("text").GetString() ?? ""); break;
                 default: await worker.Send(Wire.Write(message.RootElement)); break;
             }
         }
-        catch (Exception) { if (!quitting) MessageBox.Show("操作未完成，请稍后重试。", Title); }
+        catch (InvalidDataException ex) { if (!quitting) MessageBox.Show(ex.Message, Title); }
+        catch (Exception) { if (!quitting) MessageBox.Show("操作未完成，请检查文件格式、占用和访问权限。", Title); }
+    }
+
+    private async Task Import(string? project)
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "本地资料|*.txt;*.md;*.csv;*.docx;*.xlsx;*.pdf",
+            Title = "选择资料以在本机预览"
+        };
+        if (dialog.ShowDialog(this) != true) return;
+        var selected = dialog.FileName;
+        var clips = await Task.Run(() => Materials.Preview(selected));
+        if (!quitting) web.CoreWebView2.PostWebMessageAsJson(Wire.Write(new { clips, project }));
+    }
+
+    private Goal? FindGoal(JsonElement command) => latest?.Projects
+        .FirstOrDefault(p => p.Id == command.GetProperty("projectId").GetString())?.Goals
+        .FirstOrDefault(g => g.Id == command.GetProperty("goalId").GetString());
+
+    private void Export(JsonElement command, bool excel)
+    {
+        var g = FindGoal(command);
+        if (g?.Result is not { State: Phase.Done } job) return;
+        var pick = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = excel ? "Excel 工作簿|*.xlsx" : "Word 文档|*.docx",
+            FileName = excel ? "行动清单.xlsx" : "交付总结.docx",
+            AddExtension = true, OverwritePrompt = true
+        };
+        if (pick.ShowDialog(this) != true) return;
+        using var buffer = new MemoryStream();
+        if (excel)
+            Deliverables.Excel(buffer, Wire.Read<List<string[]>>(command.GetProperty("rows").GetRawText()));
+        else
+            Deliverables.Word(buffer, g.Title, g.Criteria, job.Output);
+        var staging = pick.FileName + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(staging, buffer.ToArray());
+            File.Move(staging, pick.FileName, overwrite:true);
+        }
+        finally { File.Delete(staging); }
+        web.CoreWebView2.PostWebMessageAsJson(Wire.Write(new { saved = true }));
     }
 
     private void Update(string state)
     {
         if (quitting) return;
-        var response = Wire.Read<Reply>(state);
+        var response = latest = Wire.Read<Reply>(state);
         island.Update(response.Projects);
         web.CoreWebView2.PostWebMessageAsJson(state);
     }
