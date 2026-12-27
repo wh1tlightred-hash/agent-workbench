@@ -7,7 +7,8 @@ const {join} = require("node:path");
 const assert = require("node:assert/strict");
 const root = join(__dirname, "..");
 const ui = name => readFileSync(join(root, "src", "Workbench.Desktop", "UI", name),"utf8");
-const html = ui("index.html").replace("/*STYLE*/", () => ui("app.css"))
+const html = ui("index.html").replace("/*STYLE*/", () => ui("app.css")+"\n"+ui("schedule.css"))
+  .replace("/*SCHEDULE*/", () => ui("schedule.js"))
   .replace("/*APPEARANCE*/", () => ui("appearance.js"))
   .replace("/*APP*/", () => ui("app.js").replace("<!--LOGO-->", () => ui("mark.svg")));
 const screenshots = join(root, "artifacts");
@@ -23,7 +24,7 @@ mkdirSync(screenshots,{recursive:true});
   const doBtn = name=>page.locator('[data-do="'+name+'"]').first();
   const act = name=>doBtn(name).click();
   const tab = name=>page.locator('[data-tab="'+name+'"]').first().click();
-  const visible = str=>page.getByText(str,{exact:false}).first().waitFor({timeout:12000});
+  const visible = str=>page.getByText(str,{exact:false}).filter({visible:true}).first().waitFor({timeout:12000});
   const checkWidth = async () => assert(await page.evaluate(()=>["#content","#sidebar"].every(s=>{
       const el=document.querySelector(s);return el.scrollWidth <= el.clientWidth+1;
     })), "horizontal overflow");
@@ -84,9 +85,11 @@ mkdirSync(screenshots,{recursive:true});
     await act("example");
     await page.evaluate(()=>window.fromHost({data:{project:pid,clips:[
       {place:"不共享.txt",text:"hidden"},
-      {place:"纪要.docx 第 3 段",text:'<img onerror="alert(1)" src="x">'}
+      {place:"纪要.docx 第 3 段",text:'联调完成后，试点项目拟于 6月12日 验收。'},
+      {place:"进度表.xlsx · 里程碑 第 8 行",text:'验收日期 6月15日，负责人为林岚。'},
+      {place:"备注.txt",text:'<img onerror="alert(1)" src="x">'}
     ]}}));
-    await page.locator('.clip input').last().check();
+    await page.locator('.clip input').nth(1).check();await page.locator('.clip input').nth(2).check();await page.locator('.clip input').last().check();
     await act("include");
     assert.match(await page.inputValue("#extraText"),/^\[S1\] 纪要/);
     await act("start");
@@ -97,16 +100,62 @@ mkdirSync(screenshots,{recursive:true});
     await tab("board");
     await visible("查看成果");
     assert.equal(await page.locator("img").count(),0);
+    await tab("result");
+    assert(await doBtn("accept").isDisabled());
+    await act("reviewDate");await visible("验收日期 6月15日");
+    await snap('verify-dates');
+    assert.equal(await page.locator("img").count(),0);
+    await page.locator('[data-do=useDate]').last().click();
+    await act('saveDecision');await visible('以 6月15日 为准');
+    await tab("board");await act('rework');
+    await page.fill('#workFeedback','请补充试点报告');await act('sendRework');
+    await visible("更新自");await visible('查看成果');
     await tab("result");await visible("交付成果");await act("revise");
-    await page.fill("#feedback","增加核对项");await act("revision");await visible("本轮待落实");
+    await page.fill("#feedback","增加核对项");await act('insertDecisions');
+    assert.match(await page.inputValue('#feedback'),/6月15日/);
+    await act("revision");await visible("本轮待落实");
     await act("accept");await visible("已验收");
+    await act("previewPlan");await visible("请一起选择");
+    assert.equal(await page.locator('[name=planRow]').count(),3);
+    await page.locator('[name=planRow]').first().uncheck();await act('importPlan');
+    await visible("请同时选中");await page.locator('[name=planRow]').first().check();
+    await act('importPlan');await visible("项目进度");
+    assert.equal(await page.locator('#planRows .msRow').count(),3);
+    const editStep=n=>page.locator('#planRows [data-id="'+n+'"]').click();
+    const closeWait=async()=>page.locator('#modal').waitFor({state:"hidden"});
+    const saveStep=async()=>{await act('saveMilestone');await closeWait()};
+    await editStep(2);
+    await page.selectOption('#msState','done');await page.fill('#msEvidence','等待核实');
+    await act('saveMilestone');await visible('请先完成并复核');await act('cancel');
+    await editStep(1);await page.fill('#msOwner','林岚');await page.fill('#msDue','2027-06-05');
+    await page.selectOption('#msState','done');await page.fill('#msEvidence','[S1] 会议纪要已核对');
+    await visible('将标记 2 个后续事项');await saveStep();
+    assert.equal(await page.locator('.msRow .pill.review').count(),2);
+    await editStep(2);await page.fill('#msOwner','陈屿');await page.fill('#msDue','2027-06-09');
+    await page.selectOption('#msState','active');await saveStep();
+    await editStep(3);await page.fill('#msOwner','苏禾');await page.fill('#msDue','2027-06-15');
+    await page.fill('#msEvidence','[S2] 进度表');await visible('原文快照 · S2');await saveStep();
+    await act('editMilestone');await page.fill('#msName','确认试点场地');await page.selectOption('#msState','blocked');
+    await page.fill('#msOwner','林岚');await page.fill('#msBlocker','等候场地回执');await saveStep();
+    await page.fill('#planSearch','场地');assert.equal(await page.locator('#planRows .msRow').count(),1);
+    await page.fill('#planSearch','');
+    await page.evaluate(()=>{document.activeElement.blur();document.querySelector('#toast').className=''});
+    await page.locator('#toast').waitFor({state:'attached'});
+    await page.waitForFunction(()=>getComputedStyle(document.querySelector('#toast')).opacity==='0');
+    await snap('schedule');
+    await page.locator('[data-do=planSection][data-id=history]').click();await visible('影响 2 项');
+    await page.locator('[data-do=planSection][data-id=decisions]').click();await visible('6月15日 为准');
+    await act('schedule');
     await page.setViewportSize({width:842,height:640});await checkWidth();
+    await snap("schedule-small");
     await act("home");await checkWidth();await snap("small");
     await act("projects");await act("newProject");
     await page.fill("#pName","隔离项目");await act("create");
     await visible("隔离项目");
     assert.equal(await page.locator(".card").count(),1);
     assert.equal(await page.locator(".record").count(),0);
+    await act("schedule");await visible("安排第一个里程碑");
+    console.log('PASS decision gating, selective rework, plan import, propagation, evidence, history and project isolation');
     await act("appearance");await checkWidth();await act("team");await checkWidth();
     await page.selectOption('[data-k="provider"]','workBuddy');
     await act('quick');await visible('第三方 workbuddy-cli');await act('cancel');

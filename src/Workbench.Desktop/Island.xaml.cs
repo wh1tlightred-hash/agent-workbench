@@ -50,7 +50,7 @@ internal sealed partial class Island : Window
     private void PaintStatus()
     {
         var attention = new SolidColorBrush(dark ? Color.FromRgb(255,167,108) : Color.FromRgb(177,76,12));
-        Resources["Signal"] = state.Status is "需处理" or "待验收" ? attention : Resources["Accent"];
+        Resources["Signal"] = state.Status is "需处理" or "待验收" or "待核对" ? attention : Resources["Accent"];
         Failed.Foreground = state.Failed > 0 ? attention : (Brush)Resources["Ink"];
         Review.Foreground = state.Review > 0 ? attention : (Brush)Resources["Ink"];
     }

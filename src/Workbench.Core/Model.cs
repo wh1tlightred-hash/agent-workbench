@@ -94,6 +94,7 @@ public sealed class Project
     public bool HasDshKey { get; set; }
     public string ApiBase { get; set; } = "https://api.openai.com/v1";
     public List<Goal> Goals { get; init; } = [];
+    public Schedule Schedule { get; set; } = new();
 }
 
 public sealed class Goal
@@ -108,6 +109,7 @@ public sealed class Goal
     public string? Group { get; init; }
     public bool Paused { get; set; }
     public bool Accepted { get; set; }
+    public List<DateQuestion> Questions { get; init; } = [];
     public List<Job> Jobs { get; init; } = [];
     [JsonIgnore] public Job? Result => Jobs.LastOrDefault(x => x.Step is Step.Summary or Step.Revision);
 
@@ -131,6 +133,8 @@ public sealed class Job
     public Phase State { get; set; }
     public string Output { get; set; } = "";
     public string Error { get; set; } = "";
+    public int Replaces { get; set; }
+    public string Feedback { get; set; } = "";
     public int Attempt { get; set; }
     public DateTimeOffset Created { get; init; } = DateTimeOffset.UtcNow;
     public DateTimeOffset? Finished { get; set; }
@@ -141,9 +145,11 @@ public record Plan(Assignment[] Tasks);
 public record Request(string Action, string? ProjectId = null, string? GoalId = null, int JobId = 0,
     string Text = "", string Criteria = "", string Brief = "", string Target = "",
     Team? Team = null, Provider[]? Allowed = null, string ApiBase = "", string Key = "",
-    Appearance? Appearance = null, string? Group = null, Provider? Service = null, string Model = "");
+    Appearance? Appearance = null, string? Group = null, Provider? Service = null, string Model = "",
+    Milestone? Item = null, int Version = 0, int[]? Rows = null);
 public record Connection(string Project, Provider Service, string Action, string Message, bool Success);
 public record Reply(List<Project> Projects, string? Notice = null, string? Error = null,
     string? FocusProject = null, string? FocusGoal = null, bool KeySaved = false,
     Appearance? Appearance = null, Dictionary<Provider,bool>? Programs = null, bool Probed = false,
-    bool CanInstall = false, Connection? Connection = null);
+    bool CanInstall = false, Connection? Connection = null, string? Changed = null,
+    ActionPreview? Preview = null);

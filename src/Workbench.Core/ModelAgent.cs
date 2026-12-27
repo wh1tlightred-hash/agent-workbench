@@ -114,12 +114,17 @@ public sealed class ModelAgent : IAgent
             .Select(e => e.GetString()).ToArray();
         string content = c.Step switch
         {
-            Step.Work => $"负责方向：{c.Member.Focus}\n目标：{c.Goal}\n建议先确认输入资料和交付范围，再对照验收条件逐项检查。",
+            Step.Work => $"负责方向：{c.Member.Focus}\n目标：{c.Goal}\n建议先确认输入资料和交付范围，再对照验收条件逐项检查。" +
+                (input.RootElement.GetProperty("request").GetString()!.Contains("用户退回意见") ?
+                    "\n修订记录："+input.RootElement.GetProperty("request").GetString()!.Split("用户退回意见：").Last().Split('\n')[0] : ""),
             Step.Review => string.Join("\n", outputs) + "\n\n复核提示：提交验收前需补充可核查的证据。",
             Step.Revision => string.Join("\n", outputs) + $"\n\n本轮待落实的修改：{c.Request}",
             Step.Summary => $"目标：{c.Goal}\n验收条件：{input.RootElement.GetProperty("acceptance").GetString()}\n\n" +
                 string.Join("\n\n", outputs) + "\n\n下一步：请确认交付范围，分配负责人并补齐缺失材料。" +
-                "\n\n|事项|负责人|截止日期|状态|依据|\n|---|---|---|---|---|\n|核对交付范围|待确认|待确认|未开始|演示模板|",
+                "\n\n|事项|负责人|截止日期|状态|依赖|依据|\n|---|---|---|---|---|---|\n" +
+                "|核对交付范围|待确认|待确认|未开始|无|演示模板|\n" +
+                "|补齐项目证据|待确认|待确认|未开始|#1|演示模板|\n" +
+                "|确认验收结果|待确认|待确认|未开始|#2|演示模板|",
             _ => $"已收到关于「{c.Goal}」的提问：{c.Request}\n这是本地流程演示。切换到真实模型后可获得分析答复。"
         };
         return "【演示 · 固定模板】\n" + content;

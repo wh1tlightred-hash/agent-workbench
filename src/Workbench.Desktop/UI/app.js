@@ -3,6 +3,7 @@ const $ = s => document.querySelector(s);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
 const brand = `<!--LOGO-->`;
 const paths = {
+  calendar:'M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M7 3v5M17 3v5M3 11h18M8 16l2 2 5-4',
   appearance:'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 0v20M16 6v12m3-9v6',
   home:'M3 4h7v7H3zM14 4h7v4h-7zM14 12h7v8h-7zM3 15h7v5H3z',
   people:'M16 20v-2a5 5 0 0 0-5-5H8a5 5 0 0 0-5 5v2M13.5 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M17 4a4 4 0 0 1 0 7M18 14q4 1 4 6',
@@ -44,6 +45,7 @@ const goal = () => project()?.goals.find(g=>g.id===gid);
 const result = g => g.jobs.findLast(j=>['summary','revision'].includes(j.step));
 const status = g => g.accepted ? ['accepted','已验收'] : g.paused ? ['queued','已暂停'] :
   g.jobs.some(j=>j.step!=='chat'&&['failed','stopped'].includes(j.state)) ? ['failed','需处理'] :
+  roadmap.unanswered(g)?['review','待核对']:
   result(g)?.state==='done' ? ['review','待验收'] : ['running','执行中'];
 const pill = ([key,label])=>`<span class="pill ${key}"><i></i>${esc(label)}</span>`;
 const btn = (act,caption,ico='',cls='',data='')=>`<button type="button" data-do="${act}" class="${cls}" ${data}>${ico?icon(ico):''}${caption}</button>`;
@@ -60,7 +62,7 @@ function navigate(page, id, g, forced=false) {
   if(!forced && (dirty||settingsEdited) && !confirm('离开会丢失尚未保存的设置，继续吗？'))return;
   if(preview){preview=null;paint()}
   if(page==='appearance')preview={...appearance};
-  if(id && id!==pid){pid=id;composer={text:'',criteria:'',brief:''};openField=''}
+  if(id && id!==pid){roadmap.reset();pid=id;composer={text:'',criteria:'',brief:''};openField=''}
   if(g!==gid){chatDraft='';chatTarget=''}
   $('#toast').className='';gid=g; view=page;tab='board';dirty=false;settingsEdited=false;
   if(page==='team'){editor=structuredClone(project().team);memberIndex=0;groupFilter=memberSearch=''}
@@ -81,6 +83,9 @@ function update(data) {
   canInstall=data.canInstall;
   projects=data.projects;
   if(!project())pid=projects[0].id;
+  if(data.preview){roadmap.preview(data.preview);return}
+  if(data.changed){roadmap.changed(data.changed);toast(data.notice);return}
+  if(data.error&&roadmap.error(data.error))return;
   if(data.connection){connectionResult(data.connection);return}
   if(data.probed){
     if($('#connectionMessage'))quickConnect(service);
@@ -108,11 +113,11 @@ function render(force) {
   const nav=(v,name,ico)=>btn(v,name,ico,'nav '+(view===v?'active':''));
   $('#sidebar').innerHTML=`<div class="logo">${brand}<b>Workbench</b></div>
     <button class="switch" data-do="projects"><span class="swIcon">${icon('folder',16)}</span><b>${esc(p.name)}</b>${icon('down',15)}</button>
-    <div class="navs">${nav('home','工作台','home')}${nav('team','团队管理','people')}${nav('settings','连接与权限','gear')}${nav('appearance','主题与外观','appearance')}</div>
+    <div class="navs">${nav('home','工作台','home')}${nav('schedule','项目推进','calendar')}${nav('team','团队管理','people')}${nav('settings','连接与权限','gear')}${nav('appearance','主题与外观','appearance')}</div>
     <div class="minor">近期目标 ${btn('newGoal','','plus','flat','title="新建目标"')}</div>
     <div id="recent">${p.goals.map(g=>btn('open',`<i class="dot ${status(g)[0]}"></i><span>${esc(g.title)}</span>`,'','nav recent '+(g.id===gid?'active':''),`data-id="${g.id}" title="${esc(g.title)}"`)).join('')||'<small>暂无进行中的目标</small>'}</div>
     <div class="foot">${icon('screen',19)}<div>本地工作区<small>数据保存在本机</small></div>${btn('quit','','exit','flat','title="退出工作台"')}</div>`;
-  const title=({home:'工作台',team:'团队管理',settings:'连接与权限',appearance:'主题与外观',goal:'目标详情'})[view];
+  const title=({home:'工作台',team:'团队管理',schedule:'项目推进',settings:'连接与权限',appearance:'主题与外观',goal:'目标详情'})[view];
   const team=goal()?.team??p.team;
   $('#header').innerHTML=`<div class="crumb">${icon('folder',16)}<span>${esc(p.name)}</span>${icon('next',14)}<b>${title}</b></div>
     <div class="row"><span id="teamState">${team.members.every(m=>m.provider==='demo')?pill(['demo','离线演示']):pill(['done','已配置模型'])}</span>
@@ -123,7 +128,8 @@ function render(force) {
     if(force||!$('#goalText')){home();refreshDispatch()}
     else $('#teamState').innerHTML=assignment().pending.length?pill(['review','待连接']):assignment().calls.every(m=>m.provider==='demo')?pill(['demo','离线演示']):pill(['done','服务已授权']);
     $('#records').innerHTML=recentRows();
-  }else if(force&&view==='team')teamView();
+  }else if(view==='schedule')roadmap.show();
+  else if(force&&view==='team')teamView();
   else if(force&&view==='settings')settings();
   else if(force&&view==='appearance')showAppearance();
   if(!force)box.scrollTop=old;
@@ -443,6 +449,7 @@ function jobButtons(j){
 function showGoal(){
   const g=goal(),t=g.team,r=result(g);
   const jobs=g.jobs.filter(j=>j.step!=='chat');
+  const replaced=new Set(jobs.filter(x=>x.replaces).map(x=>x.replaces));
   const count=jobs.filter(j=>j.state==='done').length;
   const canPause=g.jobs.some(j=>['queued','running'].includes(j.state))||g.paused;
   const state=status(g);
@@ -456,12 +463,15 @@ function showGoal(){
     <h1>${esc(g.title)}</h1>
     ${g.criteria?`<p class="criteria">验收标准　${esc(g.criteria)}</p>`:''}
     ${g.brief?`<details data-key="brief"><summary>查看资料片段</summary><pre>${esc(g.brief)}</pre></details>`:''}
+    ${roadmap.questionCards(g)}
     ${g.paused?'<p class="warning">已暂停派发。正在执行的任务会继续。中断的步骤需要重试并恢复调度。</p>':''}
     <div class="tabs">${tabs.map(([key,label,ic])=>btn('tab',label+(key==='result'&&state[0]==='review'?'<i class="dot review"></i>':''),ic,tab===key?'on':'',`data-tab="${key}"`)).join('')}</div>
     ${tab==='board'?`<div class="pacing"><b>${count} / ${jobs.length} 步已完成</b><progress value="${count}" max="${jobs.length}"></progress>
       ${r?.state==='done'?btn('tab','查看成果'+icon('arrow'),'','primary','data-tab="result"'):''}</div>
       ${jobs.map(j=>`<article class="job"><div class="spread"><div class="who">${face(t.members.findIndex(m=>m.name===j.owner),36)}
-        <div><h3>${esc(j.title)}</h3><small>#${j.id}　${esc(j.owner)} · ${stepNames[j.step]}${j.depends.length?'　依赖 '+j.depends.map(n=>'#'+n).join('、'):''}</small></div></div>${jobButtons(j)}</div>
+        <div><h3>${esc(j.title)}</h3><small>#${j.id}　${esc(j.owner)} · ${stepNames[j.step]}${j.depends.length?'　依赖 '+j.depends.map(n=>'#'+n).join('、'):''}${j.replaces?'　更新自 #'+j.replaces:''}${replaced.has(j.id)?'　· 旧版':''}</small></div></div>${jobButtons(j)}</div>
+        ${j.feedback?`<p class="msAlert">退回意见　${esc(j.feedback)}</p>`:''}
+        ${j.step==='work'&&!g.accepted&&r?.state==='done'&&!replaced.has(j.id)?btn('rework','退回单项','edit','flat rework',`data-id="${j.id}"`):''}
         ${j.error?`<p class="warning">${esc(j.error)}</p>`:''}
         ${j.output?`<details data-key="j${j.id}"><summary>查看输出</summary><pre>${cite(j.output)}</pre></details>`:
            `<p>${esc(j.input)}</p>`}</article>`).join('')}`:tab==='chat'?chatView(g):resultView(g,r)}
@@ -489,7 +499,7 @@ function resultView(g,r){
   const history=g.jobs.filter(j=>['summary','revision'].includes(j.step)&&j!==r);
   return `<article class="panel"><div class="spread"><h2>${esc(r.title)}　v${history.length+1}</h2>${r.state==='done'?`<div class="row">${btn('word','Word','file','outline')}${btn('actions','Excel','file','outline')}${btn('copy','复制','copy','outline')}</div>`:jobButtons(r)}</div>
     <pre>${cite(r.output||r.error||'等待所有前置任务完成。')}</pre>
-    ${r.state==='done'?`<div class="actions">${g.accepted?pill(['accepted','已验收']):btn('revise','退回修订','edit','outline')+btn('accept','验收通过','check','primary')}</div>`:''}
+    ${r.state==='done'?`<div class="actions resultActions">${btn('previewPlan','加入项目计划','calendar','outline')}${g.accepted?pill(['accepted','已验收']):btn('revise','退回修订','edit','outline')+btn('accept','验收通过','check','primary',roadmap.unanswered(g)?'disabled title="请先核对日期"':'')}</div>`:''}
     </article>${history.map((h,i)=>`<details data-key="v${i}"><summary>查看 v${i+1}</summary><pre>${esc(h.output)}</pre></details>`).join('')}`;
 }
 function dialog(title, body, confirmAction='',confirmLabel='确定'){
@@ -502,7 +512,7 @@ function dialog(title, body, confirmAction='',confirmLabel='确定'){
 let clips=[];
 function selectClips(rows){
   clips=rows;
-  dialog('选择要提供的片段',`<p>当前仅在本机预览。选中的片段和文件名会加入目标，可在发送前修改。表格显示原值，PDF 请核对阅读顺序和漏页。</p>
+  dialog('选择要提供的片段',`<p>仅在本机预览。勾选后，文件名、位置、修改时间和选段会加入目标，可在发送前编辑。请核对表格和 PDF 阅读顺序。</p>
     <input id="clipFilter" placeholder="在 ${rows.length} 段资料中搜索">
     <div class="clipList">${rows.map((x,i)=>`<label class="clip"><input type="checkbox" value="${i}"><div><b>${esc(x.place)}</b><pre>${esc(x.text)}</pre></div></label>`).join('')}</div>`,
     'include','加入目标');
@@ -518,16 +528,16 @@ function includeClips(){
   let index=Math.max(0,...[...composer.brief.matchAll(/^\[S(\d{1,5})\]/gm)].map(m=>+m[1]));
   const text=selection.map(el=>{
     const clip=clips[Number(el.value)];
-    return '[S'+(++index)+'] '+clip.place+'\n'+clip.text;
+    return '[S'+(++index)+'] '+clip.place.replaceAll('\n',' ')+'\n'+clip.text.replace(/^\[S(\d{1,5})\]/gm,'［S$1］');
   }).join('\n\n');
   const joined=[composer.brief,text].filter(Boolean).join('\n\n');
   if(joined.length>12000){$('#clipFilter').placeholder='所选内容过长，请减少至 12000 字以内';alert('片段合计超过 12000 字，请减少选择。');return}
   composer.brief=joined;
   $('#modal').close();openField='brief';renderExtra();
 }
-function sources(){
-  const data=goal().brief.split(/(?=^\[S\d{1,5}\])/gm), entries={};
-  for(const s of data){const m=s.match(/^\[S(\d{1,5})\]/);if(m)entries[m[1]]=s}
+function sources(g=goal()){
+  const data=g.brief.split(/(?=^\[S\d{1,5}\])/gm), entries={};
+  for(const s of data){const m=s.match(/^\[S(\d{1,5})\]/);if(m&&entries[m[1]]===undefined)entries[m[1]]=s}
   return entries;
 }
 function cite(value){
@@ -535,10 +545,10 @@ function cite(value){
   return esc(value).replace(/\[S(\d{1,5})\]/g,(token,id)=>data[id]?btn('source',token,'','ref',`data-id="${id}"`):token);
 }
 function rowHtml(row){
-  return `<div class="actionRow">${['事项','负责人','截止日期','状态','依据'].map((label,i)=>`<input maxlength="2000" placeholder="${label}" value="${esc(row[i])}">`).join('')}${btn('removeRow','','close','flat','title="移除该行"')}</div>`
+  return `<div class="actionRow">${['事项','负责人','截止日期','状态','依赖','依据'].map((label,i)=>`<input maxlength="2000" placeholder="${label}" value="${esc(row[i])}">`).join('')}${btn('removeRow','','close','flat','title="移除该行"')}</div>`
 }
 function editRows(rows){
-  dialog('导出 Excel 行动清单',`<p>${rows.length?'请核对从交付成果中识别出的行动项，可直接修改。':'没有识别到标准行动表，请手动补充。'}</p>
+  dialog('导出 Excel 行动清单',`<p>${rows.length?'请核对行动项和依赖编号。导出包含本目标的日期决定和编号资料快照。':'请手动补充行动项。导出包含本目标的日期决定和编号资料快照。'}</p>
     <div id="actionRows">${(rows.length?rows:[[]]).map(rowHtml).join('')}</div>${btn('addRow','添加事项','plus','flat')}`,
     'exportActions','另存为 Excel');
   $('#modal').className='wide';
@@ -688,7 +698,10 @@ document.addEventListener('click',e=>{
     case 'accept':case 'pause':case 'resume':case 'island':send(act);break;
     case 'chat':ask();break;
     case 'revise':
-      dialog('退回负责人修订','<label>修改意见<textarea id="feedback" rows="4" maxlength="2000"></textarea></label>','revision','提交修订');break;
+      dialog('退回负责人修订',`<label>修改意见<textarea id="feedback" rows="4" maxlength="2000"></textarea></label>
+        ${goal().questions.some(q=>q.decisions.length)?btn('insertDecisions','将已核对的决定填入意见','plus','flat'):''}`,'revision','提交修订');break;
+    case 'insertDecisions':
+      $('#feedback').value=[$('#feedback').value,...goal().questions.filter(q=>q.decisions.length).map(q=>q.topic+' · '+q.decisions.at(-1).answer)].filter(Boolean).join('\n');break;
     case 'revision':
       if(!$('#feedback').value.trim())return;
       send('revise',{text:$('#feedback').value});modal.close();break;
@@ -700,6 +713,7 @@ document.addEventListener('click',e=>{
       dialog('移除本地项目',`<p>本地记录将无法恢复。请输入完整项目名「${esc(p.name)}」确认。</p><input id="confirmName" autocomplete="off">`,'removeProject','移除');break;
     case 'removeProject':send('delete',{text:$('#confirmName').value});break;
     case 'quit':if(confirm('退出工作台并中断运行中的任务？'))send('quit');break;
+    default:roadmap.click(act,id,i);break;
   }
 });
 window.chrome.webview.addEventListener('message',event=>update(event.data));

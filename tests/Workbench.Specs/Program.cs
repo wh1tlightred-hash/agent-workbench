@@ -15,6 +15,7 @@ try
         return;
     }
     CheckOffice(dir.FullName);
+    ProjectChecks.Run(dir.FullName);
     await CheckTeams(Path.Combine(dir.FullName,"teams.sqlite"), secrets);
     var team = Team.Sample();
     var bad = team with { Members = [team.Members[0], team.Members[0]] };

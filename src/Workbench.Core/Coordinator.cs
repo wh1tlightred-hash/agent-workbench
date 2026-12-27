@@ -51,10 +51,11 @@ public sealed class Coordinator : IDisposable
     }
 
     private void Emit(string? notice = null, string? error = null, string? project = null, string? goal = null,
-        bool probed = false, Connection? connection = null)
+        bool probed = false, Connection? connection = null, string? changed = null, ActionPreview? preview = null)
     {
         updates.Writer.TryWrite(Write(new Reply(projects, notice, error, project, goal,
-            Appearance: appearance, Programs: programs, Probed: probed, CanInstall: canInstall, Connection: connection)));
+            Appearance: appearance, Programs: programs, Probed: probed, CanInstall: canInstall, Connection: connection,
+            Changed: changed, Preview: preview)));
     }
 
     public void Execute(string message)
@@ -98,6 +99,20 @@ public sealed class Coordinator : IDisposable
         }
 
         var p = projects.FirstOrDefault(x => x.Id == r.ProjectId) ?? throw new InvalidDataException("找不到项目。");
+        if (r.Action == "previewPlan")
+        {
+            Emit(preview: Workbench.Core.Schedule.Preview(p,r.GoalId,r.JobId));
+            return;
+        }
+        if (r.Action is "milestone" or "removeMilestone" or "importPlan")
+        {
+            var original = p.Schedule;
+            p.Schedule = Workbench.Core.Schedule.Apply(p,r);
+            try { store.Save(p); }
+            catch { p.Schedule = original; throw; }
+            Emit(r.Action=="importPlan"?"行动项已加入项目计划。":"项目计划已更新。", changed:r.Action);
+            return;
+        }
         if (r.Action is "connect" or "install" or "login")
         {
             Check(connecting == null, "请等待上一次连接操作结束。");
@@ -169,7 +184,7 @@ public sealed class Coordinator : IDisposable
             Check(r.Text.Trim().Length is > 0 and <= 1000 && r.Criteria.Length <= 2000 &&
                 r.Brief.Length <= 12000, "请填写目标，资料片段最多 12000 字。");
             var goal = new Goal { Title = r.Text.Trim(), Criteria = r.Criteria.Trim(), Brief = r.Brief,
-                Team = p.Team, ApiBase = p.ApiBase, Group = r.Group };
+                Team = p.Team, ApiBase = p.ApiBase, Group = r.Group, Questions=DateReview.Find(r.Brief) };
             var workers = p.Team.Members.Where(x => string.IsNullOrEmpty(r.Group) || x.Group == r.Group).ToArray();
             Check(workers.Length > 0, "指定小组没有成员，请重新选择。");
             var participants = workers.Concat(workers.Where(m => m.Reviewer != "").Select(m => p.Team.Get(m.Reviewer)))
@@ -197,6 +212,26 @@ public sealed class Coordinator : IDisposable
         var job = current.Jobs.FirstOrDefault(x => x.Id == r.JobId);
         switch (r.Action)
         {
+            case "decide":
+                Check(!current.Accepted && r.JobId>=0 && r.JobId<current.Questions.Count, "此问题已归档或不存在。");
+                var question=current.Questions[r.JobId];
+                Check(question.Decisions.Count==r.Version,"决定已更新，请重新核对。");
+                Check(r.Text.Trim().Length is >0 and <=500,"请填写本次决定。");
+                question.Decisions.Add(new(r.Text.Trim(),DateTimeOffset.UtcNow));
+                try { store.Save(p); }
+                catch { question.Decisions.RemoveAt(question.Decisions.Count-1); throw; }
+                Emit("已记录决定，原文和原成果保留。",changed:r.Action);
+                return;
+            case "rework":
+                Check(job!=null && r.Version==current.Result?.Id && !current.Accepted, "请核对最新成果版本。");
+                var additions=Planning.Rework(current,job!,r.Text);
+                Check(additions.All(j=>Authorized(p,current,current.Team.Get(j.Owner))), "需重新授权参与返工的成员。");
+                current.Jobs.AddRange(additions);
+                try { store.Save(p); }
+                catch { current.Jobs.RemoveRange(current.Jobs.Count-additions.Length,additions.Length); throw; }
+                Emit("已退回单项，后续工作将按依赖更新。",changed:r.Action);
+                Schedule();
+                return;
             case "chat":
                 var to = current.Team.Get(string.IsNullOrWhiteSpace(r.Target) ? current.Team.Lead : r.Target);
                 Check(r.Text.Trim().Length is > 0 and <= 3000, "请输入消息。");
@@ -228,7 +263,11 @@ public sealed class Coordinator : IDisposable
                 var result = current.Result;
                 if (result?.State != Phase.Done || current.Accepted)
                     throw new InvalidDataException("当前没有待验收的成果。");
-                if (r.Action == "accept") current.Accepted = true;
+                if (r.Action == "accept")
+                {
+                    Check(current.Questions.All(q=>q.Decisions.Count>0),"请先核对资料中待确认的日期。");
+                    current.Accepted = true;
+                }
                 else
                 {
                     Check(r.Text.Trim().Length is > 0 and <= 2000, "请填写具体修改意见。");

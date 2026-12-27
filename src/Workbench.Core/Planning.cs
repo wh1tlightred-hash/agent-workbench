@@ -53,11 +53,45 @@ public static class Planning
         return $"已安排 {plan.Tasks.Length} 项工作，全部完成后由{g.Team.Lead}汇总。";
     }
 
+    public static Job[] Rework(Goal g, Job original, string feedback)
+    {
+        Wire.Check(!g.Accepted && g.Result is { State:Phase.Done } && original.State==Phase.Done &&
+            original.Step==Step.Work && !g.Jobs.Any(j=>j.Replaces==original.Id),
+            "仅最新的执行任务可退回，请等当前汇总完成。");
+        Wire.Check(feedback.Trim().Length is >0 and <=2000,"请说明缺少的证据或需要修改的内容。");
+        var replaced=g.Jobs.Where(j=>j.Replaces>0).Select(j=>j.Replaces).ToHashSet();
+        var map=new Dictionary<int,int>();
+        var next=new List<Job>();
+        var lastSummary=g.Jobs.Last(j=>j.Step==Step.Summary);
+        foreach(var j in g.Jobs)
+        {
+            if (replaced.Contains(j.Id) || j.Step is not (Step.Work or Step.Review or Step.Summary))continue;
+            if (j.Step==Step.Summary && j!=lastSummary)continue;
+            if (j!=original && !j.Depends.Any(map.ContainsKey))continue;
+            var id=g.Jobs.Count+next.Count+1;
+            var instruction=j.Input;
+            if(j==lastSummary)
+                foreach(var revision in g.Jobs.Where(x=>x.Id>j.Id && x.Step==Step.Revision))
+                    instruction+="\n用户此前要求："+revision.Input;
+            next.Add(new Job
+            {
+                Id=id, Step=j.Step, Owner=j.Owner, Title=j.Title, Input=instruction, Replaces=j.Id,
+                Feedback=j==original?feedback.Trim():"",
+                Depends=j.Depends.Select(d=>map.GetValueOrDefault(d,d)).ToArray()
+            });
+            map.Add(j.Id,id);
+        }
+        Wire.Check(map.ContainsKey(lastSummary.Id),"当前汇总不包含此项工作。");
+        return next.ToArray();
+    }
+
     public static string Input(Goal g, Job job, Member actor)
     {
         var selected = new List<string>();
         const int budget = 30000;
         var visited = new HashSet<int>();
+        if(job.Feedback!="")
+            selected.Add($"本人上一版 #{job.Replaces}（需按退回意见更新）\n{g.Jobs[job.Replaces-1].Output}");
         foreach (var dep in job.Depends)
         {
             var previous = g.Jobs[dep - 1];
@@ -87,6 +121,7 @@ public static class Planning
         {
             goal = g.Title, acceptance = g.Criteria,
             request = job.Step == Step.Plan ? Prompt(g.Team) : job.Input +
+                (job.Feedback==""?"":"\n用户退回意见："+job.Feedback+"\n请提交修改后的完整成果。") +
                 (job.Step is Step.Summary or Step.Revision ? "\n" + Deliverables.Format : "\n引用资料请标注 [S编号]。"),
             references = actor.ReadBrief && job.Step != Step.Plan ? g.Brief : "",
             deliveries = selected

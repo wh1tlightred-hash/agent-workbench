@@ -83,7 +83,8 @@ internal sealed class Shell : Window
             core.NewWindowRequested += (_, ev) => ev.Handled = true;
             core.PermissionRequested += (_, ev) => ev.State = CoreWebView2PermissionState.Deny;
             core.WebMessageReceived += FromPage;
-            core.NavigateToString(Asset("index.html").Replace("/*STYLE*/", Asset("app.css"))
+            core.NavigateToString(Asset("index.html").Replace("/*STYLE*/", Asset("app.css") + "\n" + Asset("schedule.css"))
+                .Replace("/*SCHEDULE*/", Asset("schedule.js"))
                 .Replace("/*APPEARANCE*/", Asset("appearance.js"))
                 .Replace("/*APP*/", Asset("app.js").Replace("<!--LOGO-->", Asset("mark.svg"))));
             ready = true;
@@ -130,6 +131,7 @@ internal sealed class Shell : Window
                     break;
                 case "word": Export(message.RootElement, false); break;
                 case "excel": Export(message.RootElement, true); break;
+                case "projectExcel": Export(message.RootElement, true, true); break;
                 case "copy": Clipboard.SetText(message.RootElement.GetProperty("text").GetString() ?? ""); break;
                 default: await worker.Send(Wire.Write(message.RootElement)); break;
             }
@@ -146,11 +148,11 @@ internal sealed class Shell : Window
         var dialog = new Microsoft.Win32.OpenFileDialog
         {
             Filter = "本地资料|*.txt;*.md;*.csv;*.docx;*.xlsx;*.pdf",
-            Title = "选择资料以在本机预览"
+            Multiselect=true, Title = "在本机预览资料（可多选）"
         };
         if (dialog.ShowDialog(this) != true) return;
-        var selected = dialog.FileName;
-        var clips = await Task.Run(() => Materials.Preview(selected));
+        var selected = dialog.FileNames;
+        var clips = await Task.Run(() => Materials.PreviewMany(selected));
         if (!quitting) web.CoreWebView2.PostWebMessageAsJson(Wire.Write(new { clips, project }));
     }
 
@@ -158,22 +160,26 @@ internal sealed class Shell : Window
         .FirstOrDefault(p => p.Id == command.GetProperty("projectId").GetString())?.Goals
         .FirstOrDefault(g => g.Id == command.GetProperty("goalId").GetString());
 
-    private void Export(JsonElement command, bool excel)
+    private void Export(JsonElement command, bool excel, bool plan=false)
     {
-        var g = FindGoal(command);
-        if (g?.Result is not { State: Phase.Done } job) return;
+        var project=latest?.Projects.FirstOrDefault(p=>p.Id==command.GetProperty("projectId").GetString());
+        if(project==null)return;
+        var g = plan?null:FindGoal(command);
+        if (!plan && g?.Result?.State!=Phase.Done) return;
         var pick = new Microsoft.Win32.SaveFileDialog
         {
             Filter = excel ? "Excel 工作簿|*.xlsx" : "Word 文档|*.docx",
-            FileName = excel ? "行动清单.xlsx" : "交付总结.docx",
+            FileName = plan ? "项目计划.xlsx" : excel ? "行动清单.xlsx" : "交付总结.docx",
             AddExtension = true, OverwritePrompt = true
         };
         if (pick.ShowDialog(this) != true) return;
         using var buffer = new MemoryStream();
-        if (excel)
-            Deliverables.Excel(buffer, Wire.Read<List<string[]>>(command.GetProperty("rows").GetRawText()));
+        if (plan)
+            Deliverables.ProjectExcel(buffer,project);
+        else if (excel)
+            Deliverables.Excel(buffer, Wire.Read<List<string[]>>(command.GetProperty("rows").GetRawText()),g);
         else
-            Deliverables.Word(buffer, g.Title, g.Criteria, job.Output);
+            Deliverables.Word(buffer, g!.Title, g.Criteria, Deliverables.GoalText(g));
         var staging = pick.FileName + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
