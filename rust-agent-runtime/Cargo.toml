@@ -1,0 +1,26 @@
+[package]
+name = "awb-agent-runtime"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+agent-workbench = { path = "../rust-workbench" }
+awb-agent-contract = { path = "crates/contract" }
+awb-durable-agent-ledger = { path = "crates/ledger" }
+awb-synthetic-agent-cli = { path = "crates/connector" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+getrandom = "=0.4.4"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"
+
+[[bin]]
+name = "awb-agent-runtime"
+path = "src/main.rs"
+
+[[bin]]
+name = "awb-mock-agent"
+path = "crates/connector/src/bin/mock_agent.rs"

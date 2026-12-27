@@ -1,0 +1,20 @@
+[package]
+name = "awb-synthetic-agent-cli"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+awb-agent-contract = { path = "../contract" }
+awb-durable-agent-ledger = { path = "../ledger" }
+awb-owned-process = { path = "../owned-process" }
+serde_json = "=1.0.157"
+ring = "=0.17.14"
+
+[dev-dependencies]
+getrandom = "=0.4.4"
+
+[[bin]]
+name = "awb-mock-agent"
+path = "src/bin/mock_agent.rs"

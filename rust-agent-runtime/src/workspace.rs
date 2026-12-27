@@ -1,0 +1,246 @@
+use agent_workbench::host_lock::HostOwnership;
+use awb_agent_contract::sha256;
+use awb_durable_agent_ledger::{Ledger, Limits, RouteGrant};
+use awb_synthetic_agent_cli::{descriptor, fixture_digest};
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+pub(crate) const FORMAT: &str = "awb-synthetic-runtime-v1";
+const MARKER: &str = "workspace.json";
+const LEDGER: &str = "ledger.sqlite";
+const WORKDIR: &str = "fixture-workdir";
+const ARTIFACTS: &str = "artifacts";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceError {
+    UnsupportedPlatform,
+    InvalidPath,
+    AlreadyExists,
+    Fixture,
+    InvalidMarker,
+    Storage,
+    Ownership,
+}
+impl fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "synthetic workspace: {self:?}")
+    }
+}
+impl std::error::Error for WorkspaceError {}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Marker {
+    pub format: String,
+    pub workspace_id: String,
+    pub fixture_sha256: String,
+    pub connector_sha256: String,
+}
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        write!(&mut s, "{b:02x}").expect("write to string");
+    }
+    s
+}
+pub(crate) fn random_id() -> Result<String, WorkspaceError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| WorkspaceError::Storage)?;
+    Ok(hex(&b))
+}
+fn valid_hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn plain(path: &Path, dir: bool) -> Result<(), WorkspaceError> {
+    let m = fs::symlink_metadata(path).map_err(|_| WorkspaceError::InvalidPath)?;
+    if m.file_type().is_symlink() || (if dir { !m.is_dir() } else { !m.is_file() }) {
+        return Err(WorkspaceError::InvalidPath);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return Err(WorkspaceError::InvalidPath);
+        }
+    }
+    #[cfg(unix)]
+    if !dir {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return Err(WorkspaceError::InvalidPath);
+        }
+    }
+    Ok(())
+}
+fn create_private_dir(path: &Path) -> Result<(), WorkspaceError> {
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            WorkspaceError::AlreadyExists
+        } else {
+            WorkspaceError::Storage
+        }
+    })
+}
+pub(crate) fn fixed_fixture() -> Result<(PathBuf, [u8; 32]), WorkspaceError> {
+    let exe = std::env::current_exe()
+        .map_err(|_| WorkspaceError::Fixture)?
+        .canonicalize()
+        .map_err(|_| WorkspaceError::Fixture)?;
+    let fixture = exe
+        .parent()
+        .ok_or(WorkspaceError::Fixture)?
+        .join(if cfg!(windows) {
+            "awb-mock-agent.exe"
+        } else {
+            "awb-mock-agent"
+        });
+    plain(&fixture, false).map_err(|_| WorkspaceError::Fixture)?;
+    let canonical = fixture
+        .canonicalize()
+        .map_err(|_| WorkspaceError::Fixture)?;
+    if canonical != fixture {
+        return Err(WorkspaceError::Fixture);
+    }
+    let digest = fixture_digest(&fixture).map_err(|_| WorkspaceError::Fixture)?;
+    Ok((fixture, digest))
+}
+fn connector_hash() -> Result<String, WorkspaceError> {
+    Ok(sha256(
+        &serde_json::to_vec(&descriptor()).map_err(|_| WorkspaceError::Storage)?,
+    ))
+}
+fn write_marker(root: &Path, marker: &Marker) -> Result<(), WorkspaceError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut f = options
+        .open(root.join(MARKER))
+        .map_err(|_| WorkspaceError::Storage)?;
+    let bytes = serde_json::to_vec(marker).map_err(|_| WorkspaceError::Storage)?;
+    f.write_all(&bytes)
+        .and_then(|_| f.sync_all())
+        .map_err(|_| WorkspaceError::Storage)
+}
+/// Explicitly creates a NEW private synthetic workspace. A partial directory
+/// or existing file is never deleted/adopted: choose a fresh path on failure.
+pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
+    if !cfg!(target_os = "linux") {
+        return Err(WorkspaceError::UnsupportedPlatform);
+    }
+    let (_, digest) = fixed_fixture()?;
+    let marker = Marker {
+        format: FORMAT.into(),
+        workspace_id: random_id()?,
+        fixture_sha256: hex(&digest),
+        connector_sha256: connector_hash()?,
+    };
+    create_private_dir(root)?;
+    plain(root, true)?;
+    let root = root
+        .canonicalize()
+        .map_err(|_| WorkspaceError::InvalidPath)?;
+    create_private_dir(&root.join(WORKDIR))?;
+    create_private_dir(&root.join(ARTIFACTS))?;
+    let lock = HostOwnership::acquire(root.join(LEDGER)).map_err(|_| WorkspaceError::Ownership)?;
+    let grant =
+        RouteGrant::synthetic(&descriptor(), 1).map_err(|_| WorkspaceError::InvalidMarker)?;
+    let ledger = Ledger::create(
+        lock.db_path(),
+        &marker.workspace_id,
+        Limits {
+            per_project: 2,
+            global: 2,
+        },
+        vec![grant],
+    )
+    .map_err(|_| WorkspaceError::Storage)?;
+    write_marker(&root, &marker)?;
+    drop(ledger);
+    drop(lock);
+    Ok(marker)
+}
+pub(crate) struct OpenWorkspace {
+    pub marker: Marker,
+    pub fixture: PathBuf,
+    pub fingerprint: [u8; 32],
+    pub workdir: PathBuf,
+    pub artifacts: PathBuf,
+    pub ledger: Ledger,
+    pub _ownership: HostOwnership,
+}
+pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
+    if !cfg!(target_os = "linux") {
+        return Err(WorkspaceError::UnsupportedPlatform);
+    }
+    plain(root, true)?;
+    let root = root
+        .canonicalize()
+        .map_err(|_| WorkspaceError::InvalidPath)?;
+    let marker_path = root.join(MARKER);
+    plain(&marker_path, false)?;
+    let mut bytes = Vec::new();
+    File::open(marker_path)
+        .map_err(|_| WorkspaceError::InvalidMarker)?
+        .take(4097)
+        .read_to_end(&mut bytes)
+        .map_err(|_| WorkspaceError::InvalidMarker)?;
+    if bytes.len() > 4096 {
+        return Err(WorkspaceError::InvalidMarker);
+    }
+    let marker: Marker =
+        serde_json::from_slice(&bytes).map_err(|_| WorkspaceError::InvalidMarker)?;
+    if marker.format != FORMAT
+        || !valid_hex(&marker.workspace_id, 32)
+        || !valid_hex(&marker.fixture_sha256, 64)
+        || marker.connector_sha256 != connector_hash()?
+    {
+        return Err(WorkspaceError::InvalidMarker);
+    }
+    let (fixture, fingerprint) = fixed_fixture()?;
+    if marker.fixture_sha256 != hex(&fingerprint) {
+        return Err(WorkspaceError::Fixture);
+    }
+    let workdir = root.join(WORKDIR);
+    let artifacts = root.join(ARTIFACTS);
+    plain(&workdir, true)?;
+    plain(&artifacts, true)?;
+    if workdir
+        .read_dir()
+        .map_err(|_| WorkspaceError::InvalidPath)?
+        .next()
+        .is_some()
+    {
+        return Err(WorkspaceError::InvalidPath);
+    }
+    plain(&root.join(LEDGER), false)?;
+    let ownership =
+        HostOwnership::acquire(root.join(LEDGER)).map_err(|_| WorkspaceError::Ownership)?;
+    let ledger = Ledger::recover(ownership.db_path(), &marker.workspace_id)
+        .map_err(|_| WorkspaceError::Storage)?;
+    Ok(OpenWorkspace {
+        marker,
+        fixture,
+        fingerprint,
+        workdir,
+        artifacts,
+        ledger,
+        _ownership: ownership,
+    })
+}

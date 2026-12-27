@@ -1,0 +1,43 @@
+name: Rust synthetic collaboration runtime checks
+on:
+  push:
+    paths:
+      - 'rust-agent-runtime/**'
+      - 'rust-workbench/**'
+      - '.github/workflows/rust-agent-runtime.yml'
+  pull_request:
+    paths:
+      - 'rust-agent-runtime/**'
+      - 'rust-workbench/**'
+      - '.github/workflows/rust-agent-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-crate:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        manifest:
+          - rust-agent-runtime/Cargo.toml
+          - rust-agent-runtime/crates/contract/Cargo.toml
+          - rust-agent-runtime/crates/ledger/Cargo.toml
+          - rust-agent-runtime/crates/owned-process/Cargo.toml
+          - rust-agent-runtime/crates/connector/Cargo.toml
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Fetch locked dependencies
+        run: cargo +stable fetch --locked --manifest-path "${{ matrix.manifest }}"
+      - name: Check formatting
+        run: cargo +stable fmt --manifest-path "${{ matrix.manifest }}" --check
+      - name: Strict lint
+        run: cargo +stable clippy --locked --offline --manifest-path "${{ matrix.manifest }}" --all-targets -- -D warnings
+      - name: Test synthetic-only implementation (Windows execution fails closed)
+        run: cargo +stable test --locked --offline --manifest-path "${{ matrix.manifest }}"
