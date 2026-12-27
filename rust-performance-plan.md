@@ -14,9 +14,11 @@ python3 -B rust-workbench/bench/measure.py --binary rust-workbench/target/releas
 
 Windows 使用 Python 启动器 `py -3` 和带 `.exe` 的路径。每次在独立空目录起新进程，仅连接其回环端口，不触碰原数据库、不使用密钥。计时分为：启动到首次读取状态（包含轮询，约 3 ms 粒度），相同状态连续五次 GET，新增一个目标，完整执行五个固定离线任务至待验收。HTTP 延迟包含新建 TCP 连接和完整响应体传输，不含客户端 JSON 解析。记录 p50、nearest-rank p95、样本数、原始样本、响应字节、可取得的 Linux 进程 RSS/HWM（Windows 使用进程工作集/峰值工作集）；未运行图形界面或模型，缺少内存项并非零。预填 64 指 **64 个目标，不是 64 个成员**。测试为常温文件系统缓存、冷进程，不清系统缓存。程序退出后的 DB 大小不要与采样时 DB+WAL 大小混比。
 
-**B. C#/Rust 同工作量持久化**：需要 .NET 10 SDK、Rust 工具链和本仓库依赖。旧版通过项目引用调用原始 `Store.Save/Load`，不改源码；新版直接调用此预览版的 `Store.save/load`。运行前一次性构建，不计还原/编译耗时。
+**B. C#/Rust 同工作量持久化（历史复跑）**：C# 基线及其基准适配器不再作为活动 Rust 分支的代码；冻结在历史提交 `30c2e9f82bf60b9ea3172881a005fb6a6999a5e4` 中（含原 C# `e495c94` 和首次 Rust 基准）。在独立 detached worktree 复跑，不恢复旧文件到活动分支。需要 .NET 10 SDK、Rust 工具链和本仓库依赖；旧版通过项目引用调用原始 `Store.Save/Load`，新版直接调用该历史预览的 `Store.save/load`。运行前一次性构建，不计还原/编译耗时。
 
 ```sh
+git worktree add --detach ../agent-workbench-historical-bench 30c2e9f82bf60b9ea3172881a005fb6a6999a5e4
+cd ../agent-workbench-historical-bench
 dotnet build rust-workbench/bench/baseline-cs/StoreBench.csproj -c Release
 cargo build --locked --release --manifest-path rust-workbench/bench/store-rs/Cargo.toml
 python3 -B rust-workbench/bench/compare_store.py \
@@ -27,9 +29,11 @@ python3 -B rust-workbench/bench/compare_store.py \
 
 `make_fixture.py` 构造 8 / 64 人团队；一个目标包含两波工作任务（每个第二波任务依赖第一波的对应任务）和一个依赖第二波全部任务的汇总，共 9 / 65 项，每项 1 KiB 合成成果。两侧读**同一份 JSON 文件**（记录 SHA-256），一个项目、一个目标、每次相同的 attempt 修改、每个写入独立耐久提交；预热 5 次，记 30 次。另测每次新开连接并完整反序列化的恢复耗时，验证成员数、任务数和最终 attempt。各批次在同一机器交替 C#→Rust、Rust→C#；只用临时数据库，不打开私人数据。输出 raw samples 和 p50/p95，任一端失败就不出比较报告。
 
-边界：C# 用类型化模型、Rust 适配器用 `Value` 保存兼容形状；两种实现的编码器、表结构及 SQLite 版本可能不同，报告有实际序列化字节数。这是**当前两条持久化路径**的比较，不是同编译器算法赛，也不能代表最终类型化 Rust 核心。两端均应采用磁盘 WAL/FULL，禁止用内存库或掉电持久性不同的 PRAGMA 换取更好的数字。测试数据不包含真实密钥，恢复不授权新的模型调用。两端不同的 WAL checkpoint 时机可能造成长尾；保留样本，不删除“慢值”。
+边界：C# 用类型化模型、Rust 适配器用 `Value` 保存兼容形状；两种实现的编码器、表结构及 SQLite 版本可能不同，报告有实际序列化字节数。这是**当时冻结的两条持久化路径**的比较，不是同编译器算法赛，也不能代表最终类型化 Rust 核心。两端均应采用磁盘 WAL/FULL，禁止用内存库或掉电持久性不同的 PRAGMA 换取更好的数字。测试数据不包含真实密钥，恢复不授权新的模型调用。两端不同的 WAL checkpoint 时机可能造成长尾；保留样本，不删除“慢值”。
 
 ## 下一轮基准与验收
+
+下表所引旧 C# 文件均来自历史基线。当前 Rust 版本的回归检测要另外锁定两个明确的 Rust 提交及同样输入，不能把这些历史 C# 结果当成新版本已自动通过。
 
 | 原版证据与热点假设 | 同工作量实验 | 正确性门槛 |
 |---|---|---|

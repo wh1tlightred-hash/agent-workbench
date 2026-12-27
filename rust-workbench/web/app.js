@@ -38,8 +38,55 @@
   const openJobs = new Set();
   function uncertain(message) { const error = new Error(message); error.uncertain = true; return error; }
 
-  async function request(path, payload) {
-    // All calls stay with the local Rust server; no external service or credentials.
+  // Use a fixed, small command allowlist. Native mode never sends HTTP requests
+  // or falls back to a browser transport when the IPC bridge fails.
+  const COMMANDS = Object.freeze({
+    "/api/state": "state",
+    "/api/goals": "create_goal",
+    "/api/demo/run": "run_demo",
+    "/api/approvals": "decide_approval",
+    "/api/team": "configure_team",
+    "/api/milestones": "edit_milestone"
+  });
+  const native = window.__TAURI__ !== undefined ||
+    window.location?.protocol === "tauri:" || window.location?.hostname === "tauri.localhost";
+  function serviceError(status, message) {
+    const err = new Error(message);
+    err.status = status;
+    return err;
+  }
+  function resultError(value) {
+    return value && typeof value.error === "string" && Number.isInteger(value.status) &&
+      value.status >= 400 && value.status <= 599 ? serviceError(value.status, value.error) : null;
+  }
+  async function nativeRequest(path, payload) {
+    const core = window.__TAURI__?.core;
+    if (!core || typeof core.invoke !== "function") throw uncertain("原生 IPC 接口未就绪，请重新打开桌面工作台。");
+    let handle;
+    try {
+      const args = path === "/api/state" ? {} : { payload: JSON.stringify(payload) };
+      // The Rust host validates each fixed command and its strictly typed JSON.
+      const response = await Promise.race([
+        Promise.resolve().then(() => core.invoke(COMMANDS[path], args)),
+        new Promise((_, reject) => {
+          handle = setTimeout(() => reject(uncertain("本地操作超时，可能仍在执行。请先刷新状态核对结果。")), 15000);
+        })
+      ]);
+      const returned = resultError(response);
+      if (returned) throw returned;
+      return response;
+    } catch (value) {
+      const expected = resultError(value);
+      if (expected) throw expected;
+      if (value instanceof Error && (value.status || value.uncertain)) throw value;
+      const message = typeof value === "string" ? value : value?.message;
+      throw uncertain("原生 IPC 调用未确认" + (message ? "：" + message : "。") + " 请刷新状态核对。");
+    } finally {
+      if (handle !== undefined) clearTimeout(handle);
+    }
+  }
+  async function httpRequest(path, payload) {
+    // Browser preview talks only to the same-origin local Rust HTTP server.
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
     try {
@@ -54,17 +101,24 @@
       try { data = await response.json(); }
       catch (_) { throw uncertain("服务返回了无法读取的响应（HTTP " + response.status + "）。"); }
       if (!response.ok || (data && typeof data.error === "string" && !Array.isArray(data.goals))) {
-        const error = new Error(data && typeof data.error === "string" ? data.error : "请求失败（HTTP " + response.status + "）。");
-        error.status = response.status;
-        throw error;
+        throw serviceError(response.status, data && typeof data.error === "string" ? data.error : "请求失败（HTTP " + response.status + "）。");
       }
-      try { return validate(data); }
-      catch (err) { throw uncertain(err.message); }
+      return data;
     } catch (err) {
       if (err.name === "AbortError") throw uncertain("请求超时。操作可能已到达本地服务，请先刷新状态再试。");
       if (err instanceof TypeError) throw uncertain("无法连接本地 Rust 服务。请检查程序是否仍在运行。");
       throw err;
     } finally { clearTimeout(timeout); }
+  }
+  async function request(path, payload) {
+    if (!Object.prototype.hasOwnProperty.call(COMMANDS, path)) throw new Error("不支持的本地操作。");
+    const readOnly = path === "/api/state";
+    if (readOnly ? payload !== undefined : !payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new Error("本地操作参数不正确。");
+    }
+    const data = await (native ? nativeRequest(path, payload) : httpRequest(path, payload));
+    try { return validate(data); }
+    catch (err) { throw uncertain(err.message); }
   }
 
   function validate(data) {
@@ -104,7 +158,7 @@
     connected = ok;
     const n = $("connection");
     n.className = "connection " + (ok ? "connected" : "offline");
-    n.textContent = ok ? "本地服务已连接" : "连接中断";
+    n.textContent = ok ? (native ? "本地桌面已连接" : "本地服务已连接") : "连接中断";
   }
   function notify(message, error = false) {
     const n = $("notice");

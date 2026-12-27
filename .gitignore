@@ -24,3 +24,8 @@ TestResults/
 .local/
 secrets/
 .DS_Store
+
+# Rust build output
+**/target/
+**/node_modules/
+**/__pycache__/

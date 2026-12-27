@@ -39,4 +39,6 @@
 
 **第三阶段核心：**增加可序列化执行状态机与幂等命令，以及人工审批、不可变版本和明确输入的 [工作流模板](rust-workbench/src/workflows.rs)；执行状态机见 [execution.rs](rust-workbench/src/execution.rs)。目前均为独立库级能力，需接入持久化执行器与界面。现有 HTTP 入口已采用与传输无关的 [Service](rust-workbench/src/service.rs) 请求处理层，作为 Windows 本地 IPC 的复用基础。桌面迁移建议见 [Tauri 宿主设计](rust-desktop-plan.md)。
 
+**第四阶段：**活动开发代码明确迁移为 Rust-only，新增原生 Tauri 宿主（Windows 构建及 GUI 验收待完成）、事务化执行器和记忆日志、模型适配边界、资料解析及 UTC 计划库。以 [成熟度闸门](rust-maturity-matrix.md) 为长期验收标准，不把库级能力误认为完整功能。
+
 **下一张工作单：**把“指定小组 → 两份独立产物 → 外组复核 → 负责人汇总 → 退回单项”转成一份不含真实资料的双语言 fixture，先让旧版测试通过，再在 Rust 上复现。这一步能直接揭示哪些是已迁移业务行为，哪些仍只是界面演示。
