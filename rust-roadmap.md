@@ -6,10 +6,10 @@
 
 | 状态 | 行为与边界 |
 |---|---|
-| 预览界面已接通 | [本机服务](rust-workbench/src/main.rs)和[工作区](rust-workbench/src/workspace.rs)支持建目标、运行固定三人团队的五节点演示、查看结果和事件、批准或拒绝验收，再从独立 SQLite 库恢复。输出是模板，不是模型调用。「验收成果」不会授予执行工具的权限。 |
-| 有库级实现，尚未成为完整桌面能力 | [调度器](rust-workbench/src/scheduler.rs)校验依赖、就绪集合、项目并发额度、停止、重试、旧尝试回报与中断恢复；[权限模块](rust-workbench/src/policy.rs)检查授权交集、数据来源、预算与一次性执行许可。[团队派工](rust-workbench/src/team.rs)、[里程碑](rust-workbench/src/milestones.rs)及[上下文与来源预算](rust-workbench/src/context.rs)另具备核心库级实现。固定演示不等于通用并发执行器；库级测试也不等于真实连接器已获保护。 |
+| 预览界面已接通 | [本机服务](rust-workbench/src/main.rs)和[工作区](rust-workbench/src/workspace.rs)支持建目标、运行自定义最多 64 人的团队、分组/全员/负责人派工、不可变团队快照与项目计划的离线演示、查看结果和事件、批准或拒绝验收，再从独立 SQLite 库恢复。输出是模板，不是模型调用。「验收成果」不会授予执行工具的权限。 |
+| 有库级实现，尚未成为完整桌面能力 | [调度器](rust-workbench/src/scheduler.rs)校验依赖、就绪集合、项目并发额度、停止、重试、旧尝试回报与中断恢复；[权限模块](rust-workbench/src/policy.rs)检查授权交集、数据来源、预算与一次性执行许可。[团队派工](rust-workbench/src/team.rs)、[里程碑](rust-workbench/src/milestones.rs)及[上下文与来源预算](rust-workbench/src/context.rs)另具备核心库级实现。[记忆/技能卡](rust-workbench/src/memory.rs)是独立的内存组件，尚未接入持久化和用户入口；固定演示不等于通用并发执行器；库级测试也不等于真实连接器已获保护。 |
 | 可安全预检的范围 | [只读清点](rust-workbench/src/legacy.rs)面向关闭旧程序后生成的干净 SQLite 备份，仅展示项目和数量，不转换数据库、不转移资料正文或密钥。[Rust 存储](rust-workbench/src/store.rs)要求独立数据库，不能覆盖旧库。 |
-| 保留在 C# | 可编辑团队界面、真实服务、点名问答流程、单项返工、资料解析、日期核对、Word/Excel、项目排期界面、原生托盘与悬浮窗。判断迁移完成以[原版行为矩阵](rust-migration-audit.md)为准，而不是 Rust 文件数。 |
+| 保留在 C# | 真实服务、点名问答流程、单项返工、资料解析、日期核对、Word/Excel、项目排期文档导入、原生托盘与悬浮窗。判断迁移完成以[原版行为矩阵](rust-migration-audit.md)为准，而不是 Rust 文件数。 |
 
 ## 阶段与验收
 
@@ -34,5 +34,7 @@
 | 项目工具 | 首批仅支持用户选择的工作区只读资料、变更清单预览及附证据的提案。 | 每项操作记录目标、读取范围与版本；选择外部目标、写入或发布均需独立授权。不要以通用命令行或无人值守推送替代业务接口。 |
 
 设计依据是 [OpenClaw 的网关、能力和会话参考](rust-openclaw-reference.md)与 [Hermes 的委派、记忆及技能参考](rust-hermes-reference.md)。两者提供设计思路，不作为本程序运行依赖。
+
+**第二阶段已完成：**在本机预览接通团队编辑、三种派工、里程碑手工管理及持久化。
 
 **下一张工作单：**把“指定小组 → 两份独立产物 → 外组复核 → 负责人汇总 → 退回单项”转成一份不含真实资料的双语言 fixture，先让旧版测试通过，再在 Rust 上复现。这一步能直接揭示哪些是已迁移业务行为，哪些仍只是界面演示。

@@ -17,7 +17,8 @@
     stopped: ["已停止", "failed"], cancelled: ["已取消", "failed"], canceled: ["已取消", "failed"],
     blocked: ["阻塞", "pending"], ready: ["待执行", "neutral"], waiting: ["等待", "pending"],
     waiting_approval: ["等待审批", "pending"], awaiting_approval: ["等待审批", "pending"],
-    approved: ["已批准", "done"], denied: ["已拒绝", "failed"], rejected: ["已拒绝", "failed"]
+    approved: ["已批准", "done"], denied: ["已拒绝", "failed"], rejected: ["已拒绝", "failed"],
+    todo: ["待开始", "neutral"], active: ["进行中", "running"]
   };
   const stateLabel = value => {
     const key = String(value).toLowerCase();
@@ -29,9 +30,11 @@
   const needsDecision = value => ["pending", "queued", "waiting", "requested", "waiting_approval", "awaiting_approval"].includes(String(value).toLowerCase());
   const blank = message => dom("p", "empty", message);
   const list = rows => Array.isArray(rows) ? rows : [];
-  let snapshot = null, selected = null, busy = false, connected = false;
+  let snapshot = null, selected = null, busy = false, connected = false, writing = false;
   let lastRendered = "", timer = null;
   let connectionFailed = false;
+  let teamDraft = null, teamBase = null, teamBaseVersion = null, milestoneDraft = null;
+  const STEPS = { plan: "计划", work: "执行", review: "复核", summary: "汇总", chat: "问答", revision: "修订" };
   const openJobs = new Set();
   function uncertain(message) { const error = new Error(message); error.uncertain = true; return error; }
 
@@ -51,7 +54,9 @@
       try { data = await response.json(); }
       catch (_) { throw uncertain("服务返回了无法读取的响应（HTTP " + response.status + "）。"); }
       if (!response.ok || (data && typeof data.error === "string" && !Array.isArray(data.goals))) {
-        throw new Error(data && typeof data.error === "string" ? data.error : "请求失败（HTTP " + response.status + "）。");
+        const error = new Error(data && typeof data.error === "string" ? data.error : "请求失败（HTTP " + response.status + "）。");
+        error.status = response.status;
+        throw error;
       }
       try { return validate(data); }
       catch (err) { throw uncertain(err.message); }
@@ -82,6 +87,13 @@
         data.events.some(e => !e || typeof e.message !== "string")) {
       throw new Error("团队、审批或事件记录格式不兼容。");
     }
+    if (data.team_config && (!Array.isArray(data.team_config.members) || data.team_config.members.some(m => !m || typeof m.name !== "string"))) {
+      throw new Error("团队配置格式不兼容。");
+    }
+    if (data.schedule && (!Number.isInteger(data.schedule.version) || !Array.isArray(data.schedule.items) ||
+        !Array.isArray(data.schedule.history) || data.schedule.items.some(m => !m || !validId(m.id) || !Array.isArray(m.depends) || typeof m.name !== "string"))) {
+      throw new Error("项目计划格式不兼容。");
+    }
     return data;
   }
 
@@ -103,9 +115,18 @@
   }
   function lockControls() {
     $("refresh").disabled = busy;
-    $("create-goal").disabled = busy || !connected;
+    $("create-goal").disabled = busy || !connected || ($("goal-mode").value === "group" && !$("goal-group").value);
     document.querySelectorAll("[data-mutate]").forEach(el => {
       el.disabled = busy || !connected || el.dataset.fixedDisabled === "true";
+    });
+    $("edit-team").disabled = busy || !connected || !getTeam();
+    $("save-team").disabled = busy || !connected || !teamDraft || teamConflict();
+    $("add-milestone").disabled = busy || !connected || !getSchedule() || !!milestoneDraft;
+    $("save-milestone").disabled = busy || !connected || !milestoneDraft || milestoneConflict();
+    ["team-form", "milestone-form", "goal-form"].forEach(id => {
+      $(id).querySelectorAll("input,select,textarea,button:not([data-mutate])").forEach(el => {
+        if (el.id !== "create-goal") el.disabled = writing || el.dataset.fixedDisabled === "true";
+      });
     });
   }
   function setBusy(value) { busy = value; lockControls(); }
@@ -135,6 +156,7 @@
   }
   async function mutate(path, payload, success, after) {
     if (busy || !connected) return;
+    writing = true;
     setBusy(true);
     try {
       const previous = snapshot;
@@ -144,8 +166,12 @@
       notify(success);
     } catch (err) {
       if (err.uncertain) { connectionFailed = true; setConnection(false); }
+      if (err.status === 409) {
+        connectionFailed = true;
+        setConnection(false);
+      }
       notify(err.message + " 可刷新核对服务端状态。", true);
-    } finally { setBusy(false); }
+    } finally { writing = false; setBusy(false); }
   }
   function action(label, cls, handler, disabled = false) {
     const n = dom("button", "btn " + (cls || ""), label);
@@ -211,11 +237,15 @@
     }, !runnable);
     const approval = snapshot.approvals.find(a => a.goal_id !== undefined && idKey(a.goal_id) === selected);
     const reviewInfo = approval ? add(dom("p", "muted"), dom("span", "", "验收状态："), badge(approval.status)) : null;
+    const mode = goal.dispatch_mode ?? goal.dispatchMode ?? goal.mode;
+    const captured = goal.team_snapshot ?? goal.teamSnapshot;
+    const dispatch = mode ? dom("p", "muted", "派工方式：" + ({ leader: "负责人本地规则派工", all: "全队执行", group: "指定小组 · " + (goal.group || "—") }[mode] || String(mode))) : null;
+    const teamInfo = captured ? dom("p", "muted", "保存的团队：" + (captured.name || "—") + " · " + list(captured.members).length + " 人 · 并发 " + (captured.parallelism ?? "—") + " · 负责人 " + (captured.lead || "—")) : null;
     replace(section, dom("p", "eyebrow", "CURRENT GOAL"),
       add(dom("div", "heading"), dom("h2", "current-title", goal.title), badge(goal.status)),
       dom("p", "muted", "目标 #" + goal.id + " · 本地固定模板，不调用真实模型"),
       add(dom("div", "progress-line"), dom("span", "", "已完成任务"), dom("strong", "", done + " / " + count)),
-      progress, reviewInfo, add(dom("div", "actions"), run));
+      progress, dispatch, teamInfo, reviewInfo, add(dom("div", "actions"), run));
   }
 
   // Kahn-style layering. Cyclic or missing dependencies remain visible as unresolved
@@ -237,7 +267,7 @@
     const [_, tone] = stateLabel(j.state);
     const card = dom("article", "job " + tone);
     const dep = j.depends.length ? j.depends.map(id => "#" + id).join("、") : "无";
-    add(card, add(dom("div", "job-top"), dom("span", "job-id", "任务 #" + j.id), badge(j.state)),
+    add(card, add(dom("div", "job-top"), dom("span", "job-id", "任务 #" + j.id + (j.step ? " · " + (Object.hasOwn(STEPS, j.step) ? STEPS[j.step] : j.step) : "")), badge(j.state)),
       dom("h3", "", j.title), add(dom("p", "dependency"), dom("strong", "", "依赖："), dom("span", "", dep)));
     if (j.owner) add(card, dom("p", "dependency", "成员：" + j.owner));
     if (Number.isInteger(j.attempt)) add(card, dom("p", "dependency", "执行次数：" + j.attempt));
@@ -266,16 +296,253 @@
     replace($("workflow-body"), dom("p", "muted dag-intro", "按依赖层级排列任务，每张任务卡标出前置任务编号。"), stages,
       unresolved.length ? dom("p", "dag-warning", "部分任务存在缺失、循环或未解析依赖。暂不将它们归入执行顺序。") : null);
   }
+  const getTeam = () => snapshot && snapshot.team_config;
+  const getSchedule = () => snapshot && snapshot.schedule;
+  const copyMember = m => ({
+    name: String(m.name ?? ""), role: String(m.role ?? ""), prompt: String(m.prompt ?? ""),
+    provider: "demo", model: "", readBrief: false, reviewer: String(m.reviewer ?? ""), group: String(m.group ?? "")
+  });
+  function copyTeam(c) {
+    return { name: String(c.name ?? ""), lead: String(c.lead ?? ""), members: list(c.members).map(copyMember), parallelism: Number(c.parallelism ?? 2) };
+  }
+  const teamSignature = t => JSON.stringify(copyTeam(t));
+  const teamVersion = () => Number.isInteger(snapshot?.team_version) ? snapshot.team_version : null;
+  const teamConflict = () => !!teamDraft && (!getTeam() || teamSignature(getTeam()) !== teamBase ||
+    (teamBaseVersion !== null && teamVersion() !== teamBaseVersion));
+  const milestoneConflict = () => !!milestoneDraft && (!getSchedule() || getSchedule().version !== milestoneDraft.version);
+
+  function option(value, label) {
+    const n = dom("option", "", label);
+    n.value = String(value);
+    return n;
+  }
+  function fillSelect(select, choices, value) {
+    replace(select, ...choices.map(([v, label]) => option(v, label)));
+    select.value = String(value ?? "");
+    if (select.value === "" && choices.length && !choices.some(([v]) => String(v) === "")) {
+      select.value = String(choices[0][0]);
+    }
+  }
+  function groupControls() {
+    const members = list(getTeam()?.members);
+    const groups = Array.from(new Set(members.map(m => m.group).filter(g => typeof g === "string" && g.trim())));
+    const group = $("goal-group"), previous = group.value;
+    const key = JSON.stringify(groups);
+    if (key !== group.dataset.groups) {
+      group.dataset.groups = key;
+      fillSelect(group, [["", groups.length ? "请选择小组" : "尚无已保存小组"], ...groups.map(g => [g,g])], previous);
+    }
+    const show = $("goal-mode").value === "group";
+    $("goal-group-label").hidden = !show;
+    group.hidden = !show;
+    group.required = show;
+  }
+  function editableField(label, value, max, onInput, textarea = false) {
+    const input = dom(textarea ? "textarea" : "input");
+    if (textarea) input.rows = 3;
+    else { input.type = "text"; input.autocomplete = "off"; }
+    input.maxLength = max; input.value = value;
+    input.addEventListener("input", () => onInput(input.value));
+    return { input, field: add(dom("label", textarea ? "span-all" : ""), dom("span","",label), input) };
+  }
+  function teamWarning() {
+    const note = $("team-form-note");
+    note.textContent = teamConflict() ? "另一窗口已更改团队。草稿仍保留；请确认后重新读取已保存配置，避免覆盖。" : "每队最多 64 人，成员名不能重复、含空格或 @；复核者不能为本人。";
+    note.classList.toggle("conflict", teamConflict());
+  }
+  function refreshTeamChoices() {
+    if (!teamDraft) return;
+    const members = teamDraft.members.map(m => m.name.trim()).filter(Boolean);
+    const names = Array.from(new Set(members));
+    const lead = $("team-lead");
+    const leadOptions = names.map(n => [n,n]);
+    if (teamDraft.lead && !names.includes(teamDraft.lead)) leadOptions.unshift([teamDraft.lead, teamDraft.lead + "（名称不匹配）"]);
+    fillSelect(lead, [["","请选择负责人"], ...leadOptions], teamDraft.lead);
+    $("member-editor-list").querySelectorAll("[data-reviewer-index]").forEach(select => {
+      const index = Number(select.dataset.reviewerIndex), m = teamDraft.members[index];
+      const choices = names.filter(n => n !== m.name).map(n => [n,n]);
+      if (m.reviewer && !choices.some(([n]) => n === m.reviewer)) choices.unshift([m.reviewer, m.reviewer + "（不可用，请调整）"]);
+      fillSelect(select, [["","不指定复核者"], ...choices], m.reviewer);
+    });
+    $("member-draft-count").textContent = teamDraft.members.length + " / 64";
+    $("add-member").dataset.fixedDisabled = String(teamDraft.members.length >= 64);
+    teamWarning();
+  }
+  function renderTeamMembers() {
+    if (!teamDraft) return;
+    replace($("member-editor-list"), ...teamDraft.members.map((m,i) => {
+      const card = dom("article", "edit-member");
+      const remove = dom("button","btn compact danger","移除此成员");
+      remove.type = "button"; remove.dataset.fixedDisabled = String(teamDraft.members.length <= 1);
+      remove.addEventListener("click", () => {
+        if (teamDraft.members.length <= 1 || writing) return;
+        const name = m.name;
+        teamDraft.members.splice(i,1);
+        if (!teamDraft.members.some(x => x.name === name)) {
+          if (teamDraft.lead === name) teamDraft.lead = teamDraft.members[0].name;
+          teamDraft.members.forEach(x => { if (x.reviewer === name) x.reviewer = ""; });
+        }
+        renderTeamMembers();
+      });
+      const name = editableField("名称", m.name, 20, v => { m.name = v; });
+      name.input.required = true;
+      let originalName = m.name;
+      name.input.addEventListener("change", () => {
+        if (originalName && originalName !== m.name && !teamDraft.members.some(x => x !== m && x.name === originalName)) {
+          if (teamDraft.lead === originalName) teamDraft.lead = m.name;
+          teamDraft.members.forEach(x => { if (x.reviewer === originalName) x.reviewer = m.name; });
+        }
+        originalName = m.name;
+        refreshTeamChoices();
+      });
+      const role = editableField("职责（选填）", m.role, 100, v => { m.role = v; });
+      const group = editableField("小组（选填）", m.group, 24, v => { m.group = v; });
+      const prompt = editableField("提示词（选填）", m.prompt, 3000, v => { m.prompt = v; }, true);
+      const reviewer = dom("select");
+      reviewer.dataset.reviewerIndex = i;
+      reviewer.addEventListener("change", () => { m.reviewer = reviewer.value; });
+      add(card, add(dom("div","edit-member-heading"), dom("h3","","成员 " + (i+1)), remove),
+        add(dom("div","fields member-fields"), name.field, role.field, group.field,
+          add(dom("label"),dom("span","","复核者"), reviewer), prompt.field),
+        dom("p","muted","模型调用：本地 Demo · 不读取资料"));
+      return card;
+    }));
+    refreshTeamChoices(); lockControls();
+  }
+  function loadTeamDraft() {
+    const c = getTeam();
+    if (!c) return;
+    teamDraft = copyTeam(c);
+    teamBase = teamSignature(c);
+    teamBaseVersion = teamVersion();
+    $("team-name").value = teamDraft.name;
+    $("team-parallelism").value = String(teamDraft.parallelism);
+    renderTeamMembers();
+  }
+  function showTeamEditor() {
+    if (!teamDraft) loadTeamDraft();
+    if (!teamDraft) return;
+    $("team-editor").hidden = false;
+    $("team-editor-title").focus();
+    teamWarning();
+  }
+  function teamPayload() {
+    if (!teamDraft) throw new Error("请先读取团队配置。");
+    const value = copyTeam(teamDraft);
+    value.name = value.name.trim();
+    if (!value.name || value.name.length > 40 || !Number.isInteger(value.parallelism) || value.parallelism < 1 || value.parallelism > 8) throw new Error("请填写团队名称与 1–8 的并发数。");
+    if (value.members.length < 1 || value.members.length > 64) throw new Error("每队需要 1–64 名成员。");
+    const names = new Set(), folded = new Set();
+    for (const m of value.members) {
+      if (!m.name || m.name.length > 20 || /[\s@\u0000-\u001f\u007f]/u.test(m.name)) throw new Error("成员名称长度 1–20，不得包含空格、@ 或控制字符。");
+      if (folded.has(m.name.toUpperCase())) throw new Error("成员名称不能重复：" + m.name);
+      folded.add(m.name.toUpperCase()); names.add(m.name);
+      m.group = m.group.trim();
+    }
+    if (!names.has(value.lead)) throw new Error("请从已填写成员中选择负责人。");
+    for (const m of value.members) {
+      if (m.reviewer && (m.reviewer === m.name || !names.has(m.reviewer))) throw new Error("请调整 " + m.name + " 的复核者。");
+    }
+    return value;
+  }
+
   function displayTeam() {
-    const rows = snapshot ? snapshot.team : [];
+    const cfg = getTeam();
+    const rows = cfg ? cfg.members : snapshot ? snapshot.team : [];
     $("team-count").textContent = snapshot ? rows.length : "—";
+    $("team-summary").textContent = cfg ? cfg.name + " · 负责人 " + cfg.lead + " · 并发 " + cfg.parallelism : "";
     if (!rows.length) { replace($("team-list"), blank(snapshot ? "当前没有成员。" : "等待读取团队状态。")); return; }
     replace($("team-list"), ...rows.map(member => {
       const provider = String(member.provider || "未配置");
       return add(dom("article", "member"), dom("div", "avatar", Array.from(member.name)[0] || "·"),
         add(dom("div", "member-copy"), dom("h3", "", member.name), dom("p", "", member.role || "未设置职责"),
+          member.group ? dom("p", "", "小组：" + member.group) : null,
+          member.reviewer ? dom("p", "", "复核：" + member.reviewer) : null,
           dom("span", "badge neutral", provider.toLowerCase() === "demo" ? "本地演示" : provider)));
     }));
+  }
+
+  function openMilestone(item = null) {
+    if (milestoneDraft || writing || !getSchedule()) return;
+    milestoneDraft = { id: item?.id ?? 0, version: getSchedule().version };
+    $("milestone-editor-title").textContent = item ? "编辑里程碑 #" + item.id : "新建里程碑";
+    $("ms-name").value = item?.name ?? "";
+    $("ms-owner").value = item?.owner ?? "";
+    $("ms-due").value = item?.due ?? "";
+    $("ms-state").value = item?.state ?? "todo";
+    $("ms-evidence").value = item?.evidence ?? "";
+    $("ms-blocker").value = item?.blocker ?? "";
+    fillSelect($("ms-goal"), [["","无关联目标"], ...snapshot.goals.map(g => [String(g.id), "#" + g.id + " " + g.title])], item?.goalId ?? "");
+    const included = new Set(list(item?.depends).map(String));
+    const available = getSchedule().items.filter(m => m.id !== item?.id);
+    replace($("ms-deps"), ...available.map(m => {
+      const cb = dom("input"); cb.type = "checkbox"; cb.value = String(m.id); cb.checked = included.has(String(m.id));
+      return add(dom("label","dependency-choice"), cb, dom("span","", "#" + m.id + " " + m.name));
+    }));
+    if (!available.length) replace($("ms-deps"), dom("p","muted","没有其他里程碑。"));
+    $("milestone-editor").hidden = false;
+    displayMilestones(); milestoneWarning(); lockControls();
+    $("milestone-editor-title").focus();
+  }
+  function closeMilestone() {
+    milestoneDraft = null;
+    $("milestone-editor").hidden = true;
+    displayMilestones(); lockControls();
+  }
+  function milestoneWarning() {
+    const note = $("milestone-form-note");
+    const conflict = milestoneConflict();
+    note.textContent = conflict ? "计划版本已改变。草稿仍保留，请核对最新计划；关闭并重新编辑可基于最新版本提交。" :
+      "完成时需要具体验收依据；阻塞时需要原因。系统检查依赖环和前置事项，并记录改期影响。";
+    note.classList.toggle("conflict",conflict);
+  }
+  function milestonePayload() {
+    if (!milestoneDraft || milestoneConflict()) throw new Error("计划版本已改变，请核对后重新编辑。");
+    const value = id => $(id).value.trim();
+    const state = value("ms-state"), name = value("ms-name"), evidence = value("ms-evidence"), blocker = value("ms-blocker");
+    if (!name) throw new Error("请填写里程碑名称。");
+    if (state === "done" && ["","待确认","无","-"].includes(evidence)) throw new Error("完成时请填写具体验收依据。");
+    if (state === "blocked" && !blocker) throw new Error("请填写阻塞原因。");
+    return { expected_version: milestoneDraft.version, action:"upsert", item: {
+      id:milestoneDraft.id, name, owner:value("ms-owner"), due:value("ms-due"), state, evidence, blocker,
+      depends:Array.from($("ms-deps").querySelectorAll("input:checked"), cb => Number(cb.value)),
+      goalId:value("ms-goal"), sourceJob:0, sourceRow:0, recheck:false
+    }};
+  }
+  function displayMilestones() {
+    const s = getSchedule();
+    if (!s) {
+      $("schedule-summary").textContent = "当前服务尚未提供项目计划。";
+      replace($("milestone-list"), blank("无法读取计划。")); replace($("schedule-history-list"));
+      return;
+    }
+    $("schedule-summary").textContent = s.items.length + " 项 · " + s.items.filter(m=>m.state==="done").length + " 已完成 · 版本 " + s.version;
+    const byId = new Map(s.items.map(m => [String(m.id),m.name]));
+    replace($("milestone-list"), ...s.items.map(m => {
+      const edit = action("编辑", "", () => openMilestone(m), !!milestoneDraft || !!m.sourceJob);
+      const remove = action("移除", "danger", () => {
+        if (!window.confirm("移除里程碑「" + m.name + "」？")) return;
+        mutate("/api/milestones",{ expected_version:s.version, action:"remove", id:m.id },"里程碑已移除。");
+      }, !!milestoneDraft);
+      const details = [
+        "负责人：" + (m.owner || "未指定"),
+        "截止：" + (m.due || "未指定"),
+        "前置：" + (list(m.depends).map(id => "#" + id + " " + (byId.get(String(id)) || "未知")).join("；") || "无"),
+        m.goalId ? "关联目标 #" + m.goalId : ""
+      ].filter(Boolean);
+      return add(dom("article","milestone"),
+        add(dom("div","milestone-heading"),dom("h3","","#" + m.id + " " + m.name),
+          add(dom("div","milestone-badges"),badge(m.state),m.recheck ? dom("span","badge pending","需要复核") : null)),
+        add(dom("div","milestone-meta"), ...details.map(t => dom("span","",t))),
+        m.evidence ? dom("p","milestone-detail","验收依据：" + m.evidence) : null,
+        m.blocker ? dom("p","milestone-detail","阻塞原因：" + m.blocker) : null,
+        m.sourceJob ? dom("p","muted","来源资料关联项；本地手动编辑不可用。") : null,
+        add(dom("div","actions"),edit,remove));
+    }));
+    if (!s.items.length) replace($("milestone-list"),blank("还没有里程碑。可新建事项、设置负责人和前置依赖。"));
+    const history = s.history.slice().reverse();
+    replace($("schedule-history-list"), ...history.map(h => add(dom("article","history-row"),dom("span","muted","#" + h.id),dom("p","",h.description || ""))));
+    if (!history.length) replace($("schedule-history-list"),dom("p","muted","暂无变更。"));
   }
   function displayApprovals() {
     const rows = snapshot ? snapshot.approvals : [];
@@ -314,7 +581,11 @@
     lastRendered = fingerprint;
     const goal = current();
     displayMetrics(); displayGoals(); displayGoal(goal); displayWorkflow(goal);
-    displayTeam(); displayApprovals(); displayEvents(); lockControls();
+    groupControls();
+    displayTeam(); displayMilestones(); displayApprovals(); displayEvents();
+    if (teamDraft) teamWarning();
+    if (milestoneDraft) milestoneWarning();
+    lockControls();
   }
 
   $("goal-form").addEventListener("submit", event => {
@@ -322,11 +593,65 @@
     const input = $("goal-title");
     const title = input.value.trim();
     if (!title || !connected || busy) return;
-    mutate("/api/goals", { title }, "目标已创建。", (data, previous) => {
+    const mode = $("goal-mode").value;
+    const group = $("goal-group").value;
+    if (mode === "group" && !group) { notify("请选择已保存的小组。", true); return; }
+    const payload = getTeam() ? { title, mode, ...(mode === "group" ? { group } : {}) } : { title };
+    mutate("/api/goals", payload, "目标已创建。", (data, previous) => {
       const before = new Set(list(previous && previous.goals).map(g => idKey(g.id)));
       const created = data.goals.find(g => !before.has(idKey(g.id)));
       if (input.value.trim() === title) input.value = "";
       return created ? created.id : selected;
+    });
+  });
+  $("goal-mode").addEventListener("change", () => { groupControls(); lockControls(); });
+  $("goal-group").addEventListener("change", lockControls);
+  $("edit-team").addEventListener("click", showTeamEditor);
+  $("team-name").addEventListener("input", () => { if (teamDraft) teamDraft.name = $("team-name").value; });
+  $("team-lead").addEventListener("change", () => { if (teamDraft) teamDraft.lead = $("team-lead").value; });
+  $("team-parallelism").addEventListener("input", () => { if (teamDraft) teamDraft.parallelism = Number($("team-parallelism").value); });
+  $("add-member").addEventListener("click", () => {
+    if (!teamDraft || teamDraft.members.length >= 64 || writing) return;
+    let n = 1;
+    const names = new Set(teamDraft.members.map(m => m.name));
+    while (names.has("成员" + String(n).padStart(2,"0"))) n++;
+    teamDraft.members.push(copyMember({ name: "成员" + String(n).padStart(2,"0") }));
+    renderTeamMembers();
+  });
+  $("close-team").addEventListener("click", () => {
+    if (!writing) { $("team-editor").hidden = true; $("edit-team").focus(); }
+  });
+  $("reset-team").addEventListener("click", () => {
+    if (writing) return;
+    if (teamDraft && JSON.stringify(teamDraft) !== teamBase && !window.confirm("放弃当前未保存的团队草稿，重新读取已保存配置？")) return;
+    if (connected) { loadTeamDraft(); teamWarning(); }
+  });
+  $("team-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!connected || busy || !teamDraft) return;
+    if (teamConflict()) { notify("团队配置已改变，请先核对。", true); return; }
+    let team;
+    try { team = teamPayload(); }
+    catch (err) { notify(err.message, true); return; }
+    const payload = {team, ...(teamBaseVersion !== null ? {expected_version:teamBaseVersion} : {})};
+    mutate("/api/team", payload, "团队已保存，新建目标将使用新的配置。", () => {
+      teamDraft = null; teamBase = null; teamBaseVersion = null;
+      $("team-editor").hidden = true;
+      return selected;
+    });
+  });
+  $("add-milestone").addEventListener("click", () => openMilestone());
+  $("close-milestone").addEventListener("click", () => {
+    if (!writing && milestoneDraft && window.confirm("关闭编辑并放弃当前里程碑草稿？")) closeMilestone();
+  });
+  $("milestone-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!connected || busy || !milestoneDraft) return;
+    let payload;
+    try { payload = milestonePayload(); }
+    catch (err) { notify(err.message,true); return; }
+    mutate("/api/milestones", payload, "里程碑已保存。", () => {
+      closeMilestone(); return selected;
     });
   });
   $("refresh").addEventListener("click", () => refresh());

@@ -42,3 +42,54 @@ jobs:
         run: cargo build --locked
       - name: Offline HTTP lifecycle and restart
         run: python tests/http_smoke.py
+      - name: Team customization, snapshot-scoped planning and restart
+        run: python tests/team_integration.py
+      - name: Project milestone dependencies and restart
+        run: python tests/milestone_integration.py
+      - name: Build Windows release CLI preview
+        if: runner.os == 'Windows'
+        run: cargo build --release --locked
+      - name: Verify Windows release CLI preview offline
+        if: runner.os == 'Windows'
+        run: |
+          python tests/http_smoke.py --binary target/release/agent-workbench.exe
+          python tests/team_integration.py --binary target/release/agent-workbench.exe
+          python tests/milestone_integration.py --binary target/release/agent-workbench.exe
+      - name: Upload tested Windows CLI (7-day preview artifact)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: agent-workbench-rust-windows-preview
+          path: rust-workbench/target/release/agent-workbench.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  browser-preview:
+    name: Optional actual Chromium UI checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust-workbench
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Provision browser test dependency
+        id: browser_setup
+        continue-on-error: true
+        run: |
+          python -m pip install --disable-pip-version-check playwright==1.62.0
+          python -m playwright install chromium --only-shell
+          python -c "from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(); b.close(); p.stop()"
+      - name: Report unavailable browser environment
+        if: steps.browser_setup.outcome != 'success'
+        run: |
+          echo "::warning::Chromium provisioning failed; actual-browser check skipped, core HTTP jobs remain independent."
+      - name: Build preview CLI
+        if: steps.browser_setup.outcome == 'success'
+        run: cargo build --locked
+      - name: Browser team, group, milestones, security and 390px responsiveness
+        if: steps.browser_setup.outcome == 'success'
+        run: python tests/ui_browser.py

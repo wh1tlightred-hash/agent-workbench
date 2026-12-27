@@ -1,5 +1,6 @@
 pub mod context;
 pub mod legacy;
+pub mod memory;
 pub mod milestones;
 pub mod policy;
 pub mod scheduler;

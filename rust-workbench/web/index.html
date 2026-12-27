@@ -24,13 +24,21 @@
       <div class="brand-copy"><strong>Agent Workbench</strong><span>RUST · 本地工作空间</span></div>
     </div>
     <nav class="section-nav" aria-label="工作台">
-      <a href="#main">概览</a><a href="#workflow">任务依赖</a><a href="#team">协作团队</a><a href="#approvals">审批中心</a><a href="#events">事件记录</a>
+      <a href="#main">概览</a><a href="#workflow">任务依赖</a><a href="#team">协作团队</a><a href="#milestones">项目计划</a><a href="#approvals">审批中心</a><a href="#events">事件记录</a>
     </nav>
     <section class="goals-block" aria-labelledby="goals-heading">
       <div class="side-heading"><h2 id="goals-heading">目标</h2><span id="goal-count" class="count">—</span></div>
       <form id="goal-form">
         <label class="sr-only" for="goal-title">新目标名称</label>
         <input type="text" id="goal-title" name="title" minlength="1" maxlength="160" placeholder="输入新目标名称" required autocomplete="off">
+        <label for="goal-mode" class="form-label">派工方式</label>
+        <select id="goal-mode" name="mode">
+          <option value="leader">负责人自动派工（本地规则）</option>
+          <option value="all">全队执行</option>
+          <option value="group">指定小组</option>
+        </select>
+        <label for="goal-group" class="form-label" id="goal-group-label" hidden>选定小组</label>
+        <select id="goal-group" name="group" aria-labelledby="goal-group-label" hidden></select>
         <button type="submit" class="btn primary" id="create-goal" disabled>新建目标</button>
       </form>
       <div id="goal-list" class="goal-list" aria-label="已创建的目标"><p class="muted">正在连接工作台…</p></div>
@@ -52,12 +60,50 @@
       </section>
       <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
       <section class="metrics" id="metrics" aria-label="运行总览"></section>
+      <section class="card editor-panel" id="team-editor" aria-labelledby="team-editor-title" hidden>
+        <div class="card-heading"><div><p class="eyebrow">TEAM CONFIGURATION</p><h2 id="team-editor-title" tabindex="-1">编辑演示团队</h2></div><span class="badge neutral">仅 Demo</span></div>
+        <p class="muted">配置只应用于新建目标。成员职责和提示词将保存到本地；演示不会调用模型或读取外部资料。</p>
+        <form id="team-form">
+          <div class="fields headings">
+            <label>团队名称<input id="team-name" required maxlength="40" autocomplete="off"></label>
+            <label>负责人<select id="team-lead" required></select></label>
+            <label>并发数（1–8）<input id="team-parallelism" type="number" required min="1" max="8" step="1"></label>
+          </div>
+          <div class="card-heading form-heading"><h3>成员设置 <span id="member-draft-count" class="count">0</span></h3><button type="button" class="btn compact" id="add-member">添加成员</button></div>
+          <div id="member-editor-list" class="member-editor-list"></div>
+          <p id="team-form-note" class="editor-note" role="status"></p>
+          <div class="actions"><button type="submit" id="save-team" class="btn primary" data-mutate disabled>保存团队</button><button type="button" id="reset-team" class="btn">重读已保存配置</button><button type="button" id="close-team" class="btn">关闭编辑</button></div>
+        </form>
+      </section>
       <div class="work-grid">
         <div class="work-column">
           <section class="card goal-summary" id="goal-summary" aria-label="当前目标"></section>
           <section class="card" id="workflow" aria-labelledby="workflow-heading">
             <div class="card-heading"><div><p class="eyebrow">WORKFLOW</p><h2 id="workflow-heading">任务依赖</h2></div><span class="muted" id="job-count"></span></div>
             <div id="workflow-body"><p class="muted">连接后显示任务图。</p></div>
+          </section>
+          <section class="card" id="milestones" aria-labelledby="milestones-heading">
+            <div class="card-heading"><div><p class="eyebrow">PROJECT PLAN</p><h2 id="milestones-heading">项目计划</h2></div><button type="button" id="add-milestone" class="btn compact" data-mutate disabled>新建里程碑</button></div>
+            <p class="muted" id="schedule-summary">连接后读取里程碑与依赖。</p>
+            <div id="milestone-editor" class="editor-panel inset-editor" hidden>
+              <h3 id="milestone-editor-title" tabindex="-1">新建里程碑</h3>
+              <form id="milestone-form">
+                <div class="fields">
+                  <label class="span-all">名称<input id="ms-name" required maxlength="200" autocomplete="off"></label>
+                  <label>负责人<input id="ms-owner" maxlength="100" autocomplete="off"></label>
+                  <label>截止日期<input id="ms-due" type="date"></label>
+                  <label>状态<select id="ms-state"><option value="todo">待开始</option><option value="active">进行中</option><option value="blocked">阻塞</option><option value="done">已完成</option></select></label>
+                  <label>关联目标<select id="ms-goal"></select></label>
+                  <label class="span-all">验收依据<textarea id="ms-evidence" rows="3" maxlength="2000" placeholder="完成时请填写具体依据"></textarea></label>
+                  <label class="span-all">阻塞原因<textarea id="ms-blocker" rows="2" maxlength="500" placeholder="阻塞时须填写原因"></textarea></label>
+                </div>
+                <fieldset><legend>前置里程碑</legend><div id="ms-deps" class="dependency-picker"></div></fieldset>
+                <p id="milestone-form-note" class="editor-note" role="status"></p>
+                <div class="actions"><button type="submit" id="save-milestone" class="btn primary" data-mutate disabled>保存里程碑</button><button type="button" id="close-milestone" class="btn">取消编辑</button></div>
+              </form>
+            </div>
+            <div id="milestone-list"></div>
+            <details id="schedule-history"><summary>变更历史</summary><div id="schedule-history-list"></div></details>
           </section>
           <section class="card" id="events" aria-labelledby="events-heading">
             <div class="card-heading"><div><p class="eyebrow">ACTIVITY</p><h2 id="events-heading">事件记录</h2></div><span class="muted" id="event-count"></span></div>
@@ -67,6 +113,8 @@
         <div class="right-column">
           <section class="card" id="team" aria-labelledby="team-heading">
             <div class="card-heading"><div><p class="eyebrow">AGENTS</p><h2 id="team-heading">协作团队</h2></div><span class="count" id="team-count">—</span></div>
+            <p class="muted" id="team-summary"></p>
+            <div class="actions team-actions"><button type="button" id="edit-team" class="btn compact" data-mutate disabled>编辑团队</button></div>
             <div id="team-list"></div>
           </section>
           <section class="card" id="approvals" aria-labelledby="approvals-heading">
