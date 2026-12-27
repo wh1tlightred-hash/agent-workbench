@@ -612,15 +612,54 @@ impl Workers {
         }
     }
 }
-fn grand_handle(cwd: &Path, job: &OwnedHandle) -> io::Result<Option<OwnedHandle>> {
-    let pid = match fs::read_to_string(cwd.join("grand.pid")) {
-        Ok(s) => match s.trim().parse::<u32>() {
-            Ok(pid) if pid > 0 => pid,
-            _ => return Ok(None),
-        },
+fn parse_grand_pid(record: &str) -> io::Result<Option<u32>> {
+    // The create-new marker can be visible before the full write completes.
+    // Never interpret a numeric prefix as a different process identity.
+    if record.len() > 12 {
+        return Err(io::Error::other("oversized grandchild PID marker"));
+    }
+    let Some(record) = record.strip_suffix('\n') else {
+        return Ok(None);
+    };
+    let digits = record.strip_suffix('\r').unwrap_or(record);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::other("malformed grandchild PID marker"));
+    }
+    match digits.parse::<u32>() {
+        Ok(pid) if pid > 0 => Ok(Some(pid)),
+        _ => Err(io::Error::other("invalid grandchild PID")),
+    }
+}
+#[cfg(test)]
+#[test]
+fn grand_pid_marker_requires_complete_record() {
+    assert_eq!(parse_grand_pid("12").unwrap(), None);
+    assert_eq!(parse_grand_pid("123\r").unwrap(), None);
+    assert_eq!(parse_grand_pid("123\n").unwrap(), Some(123));
+    assert_eq!(parse_grand_pid("4294967295\r\n").unwrap(), Some(u32::MAX));
+    assert!(parse_grand_pid("123\n456\n").is_err());
+    assert!(parse_grand_pid("0\n").is_err());
+}
+fn grand_handle(
+    cwd: &Path,
+    job: &OwnedHandle,
+    root: &OwnedHandle,
+) -> io::Result<Option<OwnedHandle>> {
+    let record = match fs::read_to_string(cwd.join("grand.pid")) {
+        Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
+    let Some(pid) = parse_grand_pid(&record)? else {
+        return Ok(None);
+    };
+    // SAFETY: exact retained root handle; GetProcessId is observational.
+    let root_pid = unsafe { GetProcessId(root.as_raw_handle()) };
+    if root_pid == 0 || root_pid == pid {
+        return Err(io::Error::other(
+            "grandchild identity is not distinct from root",
+        ));
+    }
     // SAFETY: observational handle only. Never terminate by numeric PID.
     let handle = owned(unsafe {
         OpenProcess(
@@ -640,6 +679,12 @@ struct Evidence {
     clean: bool,
     grand: bool,
     active_before: u32,
+    active_after: Option<u32>,
+    root_signaled_before_stop: bool,
+    grand_live_before_stop: bool,
+    root_signaled_after_stop: bool,
+    pipes_joined: bool,
+    streams_complete: bool,
     sentinel_clear: bool,
     input: usize,
     out: usize,
@@ -652,6 +697,12 @@ fn report(mode: Mode, stage: Stage, reason: &str, e: Evidence) {
         clean,
         grand,
         active_before,
+        active_after,
+        root_signaled_before_stop,
+        grand_live_before_stop,
+        root_signaled_after_stop,
+        pipes_joined,
+        streams_complete,
         sentinel_clear,
         input,
         out,
@@ -659,14 +710,15 @@ fn report(mode: Mode, stage: Stage, reason: &str, e: Evidence) {
         marker,
     } = e;
     println!(
-        "mode={} stage={stage:?} reason={reason} root={} cleanup={} grand_signaled={grand} active_before={active_before} sentinel_clear={sentinel_clear} input={input} stdout={out} stderr={err} marker={marker}",
+        "mode={} stage={stage:?} reason={reason} root={} cleanup={} grand_signaled={grand} active_before={active_before} active_after={} root_signaled_before_stop={root_signaled_before_stop} grand_live_before_stop={grand_live_before_stop} root_signaled_after_stop={root_signaled_after_stop} pipes_joined={pipes_joined} streams_complete={streams_complete} sentinel_clear={sentinel_clear} input={input} stdout={out} stderr={err} marker={marker}",
         mode.name(),
         root.map_or_else(|| "unknown".into(), |c| c.to_string()),
         if clean {
             "JobEmptyRootSignaledPipesJoined"
         } else {
             "Unconfirmed"
-        }
+        },
+        active_after.map_or_else(|| "unknown".into(), |n| n.to_string())
     );
 }
 pub(super) fn run_cli() -> i32 {
@@ -778,11 +830,15 @@ pub(super) fn run_cli() -> i32 {
         let active_before = active(&job);
         let stopped = stop_tree(&job, &root);
         let root_code = exit_code(&root).ok().flatten();
+        let active_after = active(&job).ok();
+        let root_signaled_after_stop = matches!(signaled(&root), Ok(true));
         let sentinel_clear = matches!(signaled(&sentinel), Ok(false));
         let ready_missing = matches!(fs::symlink_metadata(scratch.0.join("root.ready")),Err(e) if e.kind()==io::ErrorKind::NotFound);
         let clean = stopped
             && matches!(active_before, Ok(1))
             && root_code.is_some()
+            && active_after == Some(0)
+            && root_signaled_after_stop
             && sentinel_clear
             && ready_missing;
         report(
@@ -797,6 +853,9 @@ pub(super) fn run_cli() -> i32 {
                 root: root_code,
                 clean,
                 active_before: active_before.unwrap_or(u32::MAX),
+                active_after,
+                root_signaled_after_stop,
+                pipes_joined: true, // no workers started; parent ends dropped
                 sentinel_clear,
                 ..Evidence::default()
             },
@@ -850,7 +909,7 @@ pub(super) fn run_cli() -> i32 {
                 stage = Stage::RunningObserved;
             }
             if mode.grand() && grand.is_none() {
-                match grand_handle(&scratch.0, &job) {
+                match grand_handle(&scratch.0, &job, &root) {
                     Ok(h) => grand = h,
                     Err(_) => {
                         reason = "grand_observation_failed";
@@ -865,6 +924,14 @@ pub(super) fn run_cli() -> i32 {
             match exit_code(&root) {
                 Ok(Some(code)) => {
                     root_exit = Some(code);
+                    // Root exit can race this poll's earlier PID marker read.
+                    // The fixture closes its complete marker before returning.
+                    if mode.grand() && grand.is_none() {
+                        match grand_handle(&scratch.0, &job, &root) {
+                            Ok(handle) => grand = handle,
+                            Err(_) => reason = "grand_observation_failed",
+                        }
+                    }
                     break;
                 }
                 Ok(None) => {}
@@ -894,13 +961,45 @@ pub(super) fn run_cli() -> i32 {
             u32::MAX
         }
     };
+    // Root termination and job membership accounting are separate Win32
+    // observations. A signaled root can still be included in ActiveProcesses.
+    // Prove early-exit order from the exact retained process handles, not a
+    // requirement that the pre-stop accounting sample already be one.
+    let root_signaled_before_stop = matches!(signaled(&root), Ok(true));
+    let grand_live_before_stop = grand
+        .as_ref()
+        .is_some_and(|h| matches!(in_job(h, &job), Ok(true)) && matches!(signaled(h), Ok(false)));
+    if mode == Mode::Early
+        && reason == "normal"
+        && (!root_signaled_before_stop
+            || !grand_live_before_stop
+            || !matches!(active_before, 1 | 2))
+    {
+        reason = "early_order_unconfirmed";
+    }
     let tree_clean = stop_tree(&job, &root);
     let joined = workers.join_after_stop();
+    let active_after = active(&job).ok();
+    let root_signaled_after_stop = matches!(signaled(&root), Ok(true));
+    let streams_complete = workers
+        .result(Kind::Input)
+        .is_some_and(|r| r.status == "written")
+        && workers
+            .result(Kind::Output)
+            .is_some_and(|r| r.status == "eof")
+        && workers
+            .result(Kind::Error)
+            .is_some_and(|r| r.status == "eof");
     let grand_stopped = grand
         .as_ref()
         .is_some_and(|h| matches!(signaled(h), Ok(true)));
     let sentinel_clear = matches!(signaled(&sentinel), Ok(false));
-    let clean = tree_clean && joined && (!mode.grand() || grand_stopped);
+    let clean = tree_clean
+        && joined
+        && active_after == Some(0)
+        && root_signaled_after_stop
+        && (!mode.grand() || grand_stopped)
+        && sentinel_clear;
     let input = workers.result(Kind::Input).map_or(0, |r| r.bytes);
     let stdout = workers.result(Kind::Output).map_or(0, |r| r.bytes);
     let stderr = workers.result(Kind::Error).map_or(0, |r| r.bytes);
@@ -917,6 +1016,8 @@ pub(super) fn run_cli() -> i32 {
             reason = "root_unobserved";
         } else if let Some(e) = workers.io_error() {
             reason = e;
+        } else if !streams_complete {
+            reason = "streams_incomplete";
         } else if root_exit != Some(0) {
             reason = "root_failed";
         } else if !marker {
@@ -935,6 +1036,12 @@ pub(super) fn run_cli() -> i32 {
             clean,
             grand: grand_stopped,
             active_before,
+            active_after,
+            root_signaled_before_stop,
+            grand_live_before_stop,
+            root_signaled_after_stop,
+            pipes_joined: joined,
+            streams_complete,
             sentinel_clear,
             input,
             out: stdout,

@@ -51,3 +51,17 @@ change the executable. Running the Windows test suite without enrollment
 must fail rather than skip required positive tests. The default no-feature
 test remains Unsupported. Later gates include real pre-resume API failure
 injection, supervisor abrupt-death proof, and reparse/ACL/path testing.
+
+## Early-root observed-state evidence
+
+The pre-stop ActiveProcesses sample is reported as observed, not normalized:
+the initial native run (52141526878, both MSVC toolchains) saw 2 even after
+root exit code 0 was observed. Windows process-handle signaling and job
+accounting are distinct observations; the exact retained root must be
+signaled and the distinct, job-member grandchild must be live before stop.
+The test accepts a pre-stop count of 1 or 2 only alongside those handle
+observations, then requires final job active count 0, root and grandchild
+signaled, all pipe workers joined and streams complete, fixture marker and
+sentinel unchanged. A complete newline-terminated PID marker is required
+before opening a grandchild observation handle. This is a narrow
+synthetic-only test correction; native CI must rerun on the exact repair.

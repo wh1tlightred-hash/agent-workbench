@@ -160,8 +160,20 @@ mod actual {
         let s = check("early", 0, "normal");
         assert!(
             s.contains("root=0")
+                && s.contains("root_signaled_before_stop=true")
+                && s.contains("grand_live_before_stop=true")
+                && matches!(
+                    s.split_whitespace()
+                        .find_map(|v| v.strip_prefix("active_before=")),
+                    Some("1" | "2")
+                )
+                && s.contains("active_after=0")
+                && s.contains("root_signaled_after_stop=true")
                 && s.contains("grand_signaled=true")
-                && s.contains("active_before=1"),
+                && s.contains("pipes_joined=true")
+                && s.contains("streams_complete=true")
+                && s.contains("sentinel_clear=true")
+                && s.contains("marker=true"),
             "{s}"
         );
     }
