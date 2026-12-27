@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from http_smoke import require, running
+from http_smoke import require, running, free_port
 
 
 def browser_exercise(binary, executable=None, screenshot=None):
@@ -174,6 +174,195 @@ def browser_exercise(binary, executable=None, screenshot=None):
     print("PASS: actual Chromium UI, team edit, group execution, milestone edit, literal XSS probe, keyboard and 390px layout")
 
 
+def browser_lost_reply(binary,executable=None):
+    """True committed response loss and explicit retry through the actual UI."""
+    from playwright.sync_api import expect,sync_playwright
+    with tempfile.TemporaryDirectory(prefix="awb-ui-receipt-") as temp,sync_playwright() as p:
+        path=Path(temp)/"receipt.sqlite";port=free_port()
+        browser=p.chromium.launch(headless=True,**({"executable_path":str(executable)} if executable else {}))
+        try:
+            page=browser.new_page();posts=[];mode=["drop_commit"]
+            def intercept(route):
+                req=route.request
+                if req.method!="POST":route.continue_();return
+                headers=req.all_headers()
+                posts.append((headers["x-workbench-client"],headers["x-workbench-request-seq"],req.post_data))
+                kind,mode[0]=mode[0],"normal"
+                if kind=="drop_commit":
+                    actual=route.fetch(timeout=10000)
+                    require(actual.status==200 and actual.json()["mutation_receipt"]["replayed"] is False,"Missing durable commit")
+                    route.abort()
+                elif kind=="drop_send":route.abort()
+                else:route.continue_()
+            page.route("**/api/goals",intercept)
+            with running(binary,path,port=port) as c:
+                page.goto(c.origin+"/",wait_until="domcontentloaded")
+                expect(page.locator("#create-goal")).to_be_enabled()
+                title="持久回执 — 雪"
+                page.locator("#goal-title").fill(title);page.locator("#create-goal").click()
+                expect(page.locator("#connection")).to_have_text("连接中断")
+                expect(page.locator("#create-goal")).to_be_disabled()
+                stored=page.evaluate("sessionStorage.getItem('awb-request-client-v1')")
+                require(title not in stored and "payload" not in stored,"Private body persisted")
+                goals=c.data("GET","/api/state")["goals"]
+                require(len(goals)==1 and goals[0]["title"]==title,"Commit missing before drop")
+                require(len(posts)==1,"Automatic retransmission")
+            with running(binary,path,port=port) as c:
+                page.reload(wait_until="domcontentloaded")
+                expect(page.locator("#notice")).to_contain_text("回执已核对")
+                expect(page.locator("#create-goal")).to_be_enabled()
+                expect(page.locator(".current-title")).to_have_text(title)
+                require(len(posts)==1 and len(c.data("GET","/api/state")["goals"])==1,"Duplicate after restart/reload")
+                new_id=page.evaluate("JSON.parse(sessionStorage.getItem('awb-request-client-v1')).id")
+                require(new_id!=posts[0][0],"Recovery reused previous document's write identity")
+                mode[0]="drop_commit";page.locator("#goal-title").fill("同页丢包");page.locator("#create-goal").click()
+                expect(page.locator("#connection")).to_have_text("连接中断")
+                page.locator("#refresh").click()
+                expect(page.locator("#notice")).to_contain_text("回执已核对")
+                expect(page.locator("#goal-title")).to_have_value("")
+                require(len(posts)==2 and len(c.data("GET","/api/state")["goals"])==2,"Duplicate same-page")
+                mode[0]="drop_send";page.locator("#goal-title").fill("未到达");page.locator("#create-goal").click()
+                expect(page.locator("#connection")).to_have_text("连接中断")
+                require(len(c.data("GET","/api/state")["goals"])==2,"Dropped send reached host")
+                dialogs=[]
+                def confirm(dialog):dialogs.append(dialog.message);dialog.accept()
+                page.on("dialog",confirm);page.locator("#refresh").click()
+                expect(page.locator("#notice")).to_contain_text("同一请求回执已确认")
+                expect(page.locator("#goal-title")).to_have_value("")
+                require(dialogs and "相同请求编号" in dialogs[0] and len(posts)==4 and posts[-1]==posts[-2],"Retry lacked confirmation or changed identity")
+                require(len(c.data("GET","/api/state")["goals"])==3,"Explicit retry not applied once")
+        finally:browser.close()
+    print("PASS: browser committed response loss, restart, same-page recovery and explicit same-ID retry")
+
+
+def browser_definite_rejection_and_duplicate_tabs(binary,executable=None):
+    """Real browser: normal 409 unblocks controls; copied tab metadata cannot replay another tab."""
+    import json
+    from playwright.sync_api import expect,sync_playwright
+    with tempfile.TemporaryDirectory(prefix="awb-ui-isolation-") as temp:
+        with running(binary,Path(temp)/"isolation.sqlite") as c,sync_playwright() as p:
+            browser=p.chromium.launch(headless=True,**({"executable_path":str(executable)} if executable else {}))
+            try:
+                cfg=c.data("GET","/api/state")["team_config"];cfg["parallelism"]=1
+                c.data("POST","/api/team",obj={"team":cfg})
+                a=c.data("POST","/api/goals",obj={"title":"容量 A","mode":"all"})["goals"][-1]["id"]
+                b=c.data("POST","/api/goals",obj={"title":"等待 B","mode":"all"})["goals"][-1]["id"]
+                c.data("POST","/api/execution",obj={"goal_id":a,"command_id":1,"action":"start"})
+                s0=c.data("POST","/api/execution",obj={"goal_id":a,"command_id":2,"action":"claim"})
+                job=next(j for g in s0["goals"] if g["id"]==a for j in g["jobs"] if j["state"]=="running")
+                context=browser.new_context()
+                page=context.new_page();page.goto(c.origin+"/",wait_until="domcontentloaded")
+                expect(page.locator(".current-title")).to_have_text("等待 B")
+                expect(page.locator("#create-goal")).to_be_enabled()
+                with page.expect_response(lambda r:r.request.method=="POST" and r.url.endswith("/api/demo/run")) as result:
+                    page.get_by_role("button",name="开始本地演示",exact=True).click()
+                refused=result.value
+                require(refused.status==409 and refused.json()["definitive_rejection"] is True,"Domain rejection not definitive")
+                expect(page.locator("#notice")).to_contain_text("此操作未提交")
+                expect(page.locator("#connection")).to_have_text("本地服务已连接")
+                expect(page.locator("#create-goal")).to_be_enabled()
+                require(page.evaluate("JSON.parse(sessionStorage.getItem('awb-request-client-v1')).pending") is None,"Rejected request locks page")
+                page.locator(f'[data-goal-id="{a}"]').click()
+                page.locator(f'[data-execution-action="stop"][data-execution-job-id="{job["id"]}"]').click()
+                expect(page.locator("#notice")).to_contain_text("已同步")
+                page.locator(f'[data-goal-id="{b}"]').click()
+                page.get_by_role("button",name="开始本地演示",exact=True).click()
+                expect(page.get_by_role("button",name="演示已完成",exact=True)).to_be_disabled()
+                # Exact sessionStorage clone before startup, like a browser duplicate.
+                old=page.evaluate("sessionStorage.getItem('awb-request-client-v1')")
+                duplicate=context.new_page()
+                duplicate.add_init_script("sessionStorage.setItem('awb-request-client-v1',"+json.dumps(old)+")")
+                duplicate.goto(c.origin+"/",wait_until="domcontentloaded")
+                expect(duplicate.locator("#create-goal")).to_be_enabled()
+                identity=lambda x:x.evaluate("JSON.parse(sessionStorage.getItem('awb-request-client-v1')).id")
+                require(identity(page)!=identity(duplicate),"Duplicated tab reused a live request identity")
+                def create(target,title):
+                    target.locator("#goal-title").fill(title)
+                    with target.expect_response(lambda r:r.request.method=="POST" and r.url.endswith("/api/goals")) as info:
+                        target.locator("#create-goal").click()
+                    require(info.value.status==200 and info.value.json()["mutation_receipt"]["replayed"] is False,"Independent intent falsely replayed/conflicted")
+                    expect(target.locator(".current-title")).to_have_text(title)
+                for target,title in [(page,"same"),(duplicate,"same"),(page,"different A"),(duplicate,"different B")]:create(target,title)
+                goals=c.data("GET","/api/state")["goals"]
+                require(sum(g["title"]=="same" for g in goals)==2 and len(goals)==6,"Distinct same/different intents not preserved")
+
+                attempts=[]
+                def lost(route):
+                    if route.request.method=="POST":
+                        attempts.append(route.request.url)
+                        actual=route.fetch()
+                        require(actual.status==200,"Missing committed response")
+                        route.abort()
+                    else:route.continue_()
+                page.route("**/api/goals",lost)
+                page.locator("#goal-title").fill("pending original")
+                page.locator("#create-goal").click()
+                expect(page.locator("#connection")).to_have_text("连接中断")
+                copied=page.evaluate("sessionStorage.getItem('awb-request-client-v1')")
+                fork=context.new_page()
+                fork.add_init_script("sessionStorage.setItem('awb-request-client-v1',"+json.dumps(copied)+")")
+                fork.goto(c.origin+"/",wait_until="domcontentloaded")
+                expect(fork.locator("#notice")).to_contain_text("另一个标签页持有待确认请求")
+                expect(fork.locator("#create-goal")).to_be_disabled()
+                require(len(c.data("GET","/api/state")["goals"])==7,"Pending clone posted automatically")
+                fork.on("dialog",lambda d:d.accept())
+                fork.locator("#refresh").click()
+                expect(fork.locator("#create-goal")).to_be_enabled()
+                require(identity(fork)!=identity(page),"Confirmed clone fork kept old ID")
+                # Silent polling, if it already resolved the receipt, is
+                # allowed; it must never cause another POST.
+                if page.evaluate("JSON.parse(sessionStorage.getItem('awb-request-client-v1')).pending") is not None:
+                    page.locator("#refresh").click()
+                    expect(page.locator("#notice")).to_contain_text("回执已核对")
+                expect(page.locator("#create-goal")).to_be_enabled()
+                require(len(attempts)==1 and len(c.data("GET","/api/state")["goals"])==7,"Fork changed original pending outcome")
+                # Critical sequential stale clone: capture CLEAN identity,
+                # let A commit the copied sequence, close A, then launch B.
+                # B must not reuse that now-unlocked client ID/sequence.
+                page.unroute("**/api/goals",lost)
+                stale=page.evaluate("sessionStorage.getItem('awb-request-client-v1')")
+                original_id=identity(page)
+                create(page,"after-close same")
+                page.close()
+                late=context.new_page()
+                late.add_init_script("sessionStorage.setItem('awb-request-client-v1',"+json.dumps(stale)+")")
+                late.goto(c.origin+"/",wait_until="domcontentloaded")
+                expect(late.locator("#create-goal")).to_be_enabled()
+                require(identity(late)!=original_id,"Closed-original stale copy regained old write identity")
+                create(late,"after-close same");create(late,"after-close different")
+                goals=c.data("GET","/api/state")["goals"]
+                require(sum(g["title"]=="after-close same" for g in goals)==2 and len(goals)==10,"Sequential copied identity falsely replayed new intent")
+
+                # First HTTP send is intentionally delivered an unexpected
+                # replay receipt by a transport fault. Never claim success.
+                collision=context.new_page()
+                def unexpected_replay(route):
+                    if route.request.method=="POST":
+                        original=route.fetch()
+                        repeated=route.fetch()
+                        require(original.json()["mutation_receipt"]["replayed"] is False and repeated.json()["mutation_receipt"]["replayed"] is True,"Collision fixture incorrect")
+                        route.fulfill(response=repeated)
+                    else:route.continue_()
+                collision.route("**/api/goals",unexpected_replay)
+                collision.goto(c.origin+"/",wait_until="domcontentloaded")
+                expect(collision.locator("#create-goal")).to_be_enabled()
+                collision.locator("#goal-title").fill("unexpected replay")
+                collision.locator("#create-goal").click()
+                expect(collision.locator("#notice")).to_contain_text("首次提交收到旧回执")
+                expect(collision.locator("#create-goal")).to_be_disabled()
+                require(collision.evaluate("JSON.parse(sessionStorage.getItem('awb-request-client-v1')).pending.collision") is True,"Unexpected replay marker not durable")
+                collision.reload(wait_until="domcontentloaded")
+                expect(collision.locator("#notice")).to_contain_text("旧回执身份冲突")
+                expect(collision.locator("#create-goal")).to_be_disabled()
+                collision.on("dialog",lambda d:d.accept())
+                collision.locator("#refresh").click()
+                expect(collision.locator("#create-goal")).to_be_enabled()
+                require(len(c.data("GET","/api/state")["goals"])==11,"Collision recovery posted new mutation")
+                context.close()
+            finally:browser.close()
+    print("PASS: real Chromium definitive business conflicts and independent duplicated tabs")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     default = Path(__file__).resolve().parents[1] / "target" / "debug" / (
@@ -183,4 +372,7 @@ if __name__ == "__main__":
     parser.add_argument("--browser-executable", type=Path)
     parser.add_argument("--screenshot", type=Path)
     a = parser.parse_args()
-    browser_exercise(a.binary.resolve(strict=True), a.browser_executable, a.screenshot)
+    binary=a.binary.resolve(strict=True)
+    browser_exercise(binary,a.browser_executable,a.screenshot)
+    browser_lost_reply(binary,a.browser_executable)
+    browser_definite_rejection_and_duplicate_tabs(binary,a.browser_executable)

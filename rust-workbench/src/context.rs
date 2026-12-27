@@ -1,11 +1,13 @@
 //! Scoped context assembly for the text-only core. No I/O or provider calls.
 //! All registrations, selections and grants are produced by the trusted coordinator,
 //! never by a model. Persist the exact source versions and output lineage with each
-//! attempt. A built payload is not a permission token: re-check live policy just
+//! attempt, including explicit chat recipient/purpose. A built payload is not a permission token: re-check live policy just
 //! before sending it. Label user-provided goal/input sensitivity explicitly; this
 //! module cannot classify prose, recover forgotten lineage, or revoke data sent.
+use crate::materials::{Fingerprint, MaterialFormat, MaterialPreview};
 use crate::policy::{Sensitivity, SourceKind, SourceMetadata, SourceVersion};
 use crate::scheduler::Step;
+use ring::digest::{self, SHA256};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -89,6 +91,16 @@ pub fn budget_deliveries(items: &[String], budget: usize) -> Result<Vec<String>>
     Ok(result)
 }
 
+fn step_name(step: Step) -> &'static str {
+    match step {
+        Step::Plan => "plan",
+        Step::Work => "work",
+        Step::Review => "review",
+        Step::Summary => "summary",
+        Step::Chat => "chat",
+        Step::Revision => "revision",
+    }
+}
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
@@ -114,7 +126,12 @@ pub struct GoalInput {
 }
 enum Content {
     Goal(GoalInput),
+    ChatQuestion {
+        member: String,
+        input: GoalInput,
+    },
     Material {
+        document: Option<[u8; 32]>,
         citation: u32,
         place: String,
         text: String,
@@ -127,6 +144,23 @@ enum Content {
         text: String,
     },
 }
+#[derive(Clone, Eq, PartialEq)]
+enum SourceBinding {
+    Goal,
+    ChatQuestion(String),
+    Material,
+    Output(String, Step),
+}
+impl Content {
+    fn binding(&self) -> SourceBinding {
+        match self {
+            Self::Goal(_) => SourceBinding::Goal,
+            Self::ChatQuestion { member, .. } => SourceBinding::ChatQuestion(member.clone()),
+            Self::Material { .. } => SourceBinding::Material,
+            Self::Output { member, step, .. } => SourceBinding::Output(member.clone(), *step),
+        }
+    }
+}
 struct Snapshot {
     meta: SourceMetadata,
     content: Content,
@@ -135,11 +169,111 @@ struct Snapshot {
     materials: BTreeSet<SourceVersion>,
     chat_owners: BTreeSet<String>,
 }
+struct FrozenSnapshot {
+    data: Snapshot,
+    digest: [u8; 32],
+}
+/// Opaque source registration from an immutable catalog, not freeform metadata.
+pub struct CatalogSource {
+    identity: Arc<()>,
+    project: String,
+    metadata: SourceMetadata,
+    digest: [u8; 32],
+}
+impl CatalogSource {
+    pub fn project_id(&self) -> &str {
+        &self.project
+    }
+    pub fn metadata(&self) -> &SourceMetadata {
+        &self.metadata
+    }
+    pub fn content_sha256(&self) -> &[u8; 32] {
+        &self.digest
+    }
+    pub(crate) fn same_issuer(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+}
+impl fmt::Debug for CatalogSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CatalogSource([REDACTED])")
+    }
+}
+/// Exact immutable payload; only the catalog can issue it. This is not a grant.
+pub struct VerifiedContext {
+    identity: Arc<()>,
+    project: String,
+    goal: String,
+    task: String,
+    member: String,
+    step: Step,
+    attempt: u32,
+    keys: Vec<SourceVersion>,
+    proofs: BTreeMap<SourceVersion, [u8; 32]>,
+    material_versions: BTreeSet<SourceVersion>,
+    wire: String,
+    body_digest: [u8; 32],
+    binding_digest: [u8; 32],
+}
+impl VerifiedContext {
+    pub fn project_id(&self) -> &str {
+        &self.project
+    }
+    pub fn goal_id(&self) -> &str {
+        &self.goal
+    }
+    pub fn task_id(&self) -> &str {
+        &self.task
+    }
+    pub fn member_id(&self) -> &str {
+        &self.member
+    }
+    pub fn step(&self) -> Step {
+        self.step
+    }
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+    pub fn source_versions(&self) -> &[SourceVersion] {
+        &self.keys
+    }
+    pub fn payload(&self) -> &str {
+        &self.wire
+    }
+    pub fn body_sha256(&self) -> &[u8; 32] {
+        &self.body_digest
+    }
+    pub fn binding_sha256(&self) -> &[u8; 32] {
+        &self.binding_digest
+    }
+    pub fn material_versions(&self) -> &BTreeSet<SourceVersion> {
+        &self.material_versions
+    }
+    pub(crate) fn matches_registration(&self, r: &CatalogSource) -> bool {
+        Arc::ptr_eq(&self.identity, &r.identity)
+            && self.project == r.project
+            && self.goal == r.metadata.goal_id
+            && self.proofs.get(&r.metadata.key) == Some(&r.digest)
+    }
+}
+impl fmt::Debug for VerifiedContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("VerifiedContext([REDACTED])")
+    }
+}
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DocumentRevision {
+    digest: [u8; 32],
+    format: MaterialFormat,
+    sensitivity: Sensitivity,
+}
 pub struct ContextCatalog {
     project: String,
     goal: String,
     identity: Arc<()>,
-    sources: BTreeMap<SourceVersion, Snapshot>,
+    sources: BTreeMap<SourceVersion, FrozenSnapshot>,
+    bindings: BTreeMap<String, SourceBinding>,
+    documents: BTreeMap<(String, String), DocumentRevision>,
     citations: BTreeMap<u32, String>,
 }
 /// Grant represents current, coordinator-owned scope at context-build time.
@@ -220,6 +354,8 @@ impl ContextCatalog {
             goal: goal_id.into(),
             identity: Arc::new(()),
             sources: BTreeMap::new(),
+            bindings: BTreeMap::new(),
+            documents: BTreeMap::new(),
             citations: BTreeMap::new(),
         })
     }
@@ -235,21 +371,132 @@ impl ContextCatalog {
         }
         Ok(())
     }
-    fn insert(&mut self, snapshot: Snapshot) -> SourceMetadata {
+    fn insert(&mut self, snapshot: Snapshot) -> Result<SourceMetadata> {
         let meta = snapshot.meta.clone();
-        self.sources.insert(meta.key.clone(), snapshot);
-        meta
+        let binding = snapshot.content.binding();
+        if self
+            .bindings
+            .get(&meta.key.id)
+            .is_some_and(|original| original != &binding)
+        {
+            return Err(ContextError::AmbiguousVersion);
+        }
+        let digest = self.fingerprint_source(&snapshot)?;
+        self.bindings.entry(meta.key.id.clone()).or_insert(binding);
+        self.sources.insert(
+            meta.key.clone(),
+            FrozenSnapshot {
+                data: snapshot,
+                digest,
+            },
+        );
+        Ok(meta)
     }
     fn lookup(&self, key: &SourceVersion) -> Result<&Snapshot> {
-        self.sources.get(key).ok_or(ContextError::MissingSource)
+        self.sources
+            .get(key)
+            .map(|entry| &entry.data)
+            .ok_or(ContextError::MissingSource)
     }
-    /// Add one immutable goal/instruction envelope (including each new chat or
-    /// feedback request). Its classification is independent of material grants.
-    pub fn register_goal_input(
+    fn fingerprint_source(&self, snap: &Snapshot) -> Result<[u8; 32]> {
+        let mut h = Fingerprint::new(b"awb/catalog-source/v1");
+        h.text(&self.project);
+        h.text(&self.goal);
+        h.key(&snap.meta.key);
+        h.text(match snap.meta.sensitivity {
+            Sensitivity::Public => "public",
+            Sensitivity::ProjectPrivate => "project_private",
+            Sensitivity::Restricted => "restricted",
+            Sensitivity::Secret => "secret",
+        });
+        match &snap.content {
+            Content::Goal(input) | Content::ChatQuestion { input, .. } => {
+                if let Content::ChatQuestion { member, .. } = &snap.content {
+                    h.text("chat_question");
+                    h.text(member);
+                } else {
+                    h.text("common_goal");
+                }
+                h.text(&input.goal);
+                h.text(&input.acceptance);
+                h.text(&input.request);
+            }
+            Content::Material {
+                document,
+                citation,
+                place,
+                text,
+            } => {
+                h.text("material");
+                h.field(document.as_ref().map_or(&[][..], |d| &d[..]));
+                h.field(&citation.to_be_bytes());
+                h.text(place);
+                h.text(text);
+            }
+            Content::Output {
+                member,
+                step,
+                sequence,
+                title,
+                text,
+            } => {
+                h.text("output");
+                h.text(member);
+                h.text(step_name(*step));
+                h.field(&sequence.to_be_bytes());
+                h.text(title);
+                h.text(text);
+            }
+        }
+        for parent in &snap.meta.derived_from {
+            h.key(parent);
+            h.field(
+                &self
+                    .sources
+                    .get(parent)
+                    .ok_or(ContextError::MissingSource)?
+                    .digest,
+            );
+        }
+        Ok(h.finish())
+    }
+    pub fn source_registration(&self, key: &SourceVersion) -> Result<CatalogSource> {
+        let s = self.sources.get(key).ok_or(ContextError::MissingSource)?;
+        Ok(CatalogSource {
+            identity: self.identity.clone(),
+            project: self.project.clone(),
+            metadata: s.data.meta.clone(),
+            digest: s.digest,
+        })
+    }
+    /// Explicit common, non-chat input. Never import an unknown audience as common.
+    pub fn register_common_goal_input(
         &mut self,
         key: SourceVersion,
         input: GoalInput,
         sensitivity: Sensitivity,
+    ) -> Result<SourceMetadata> {
+        self.register_input(key, input, sensitivity, None)
+    }
+    /// Questions must identify their recipient and are accepted only for Chat.
+    pub fn register_chat_input(
+        &mut self,
+        key: SourceVersion,
+        member: &str,
+        input: GoalInput,
+        sensitivity: Sensitivity,
+    ) -> Result<SourceMetadata> {
+        if !valid_id(member) {
+            return Err(ContextError::InvalidId);
+        }
+        self.register_input(key, input, sensitivity, Some(member))
+    }
+    fn register_input(
+        &mut self,
+        key: SourceVersion,
+        input: GoalInput,
+        sensitivity: Sensitivity,
+        member: Option<&str>,
     ) -> Result<SourceMetadata> {
         self.check_insert(&key)?;
         if input.goal.trim().is_empty()
@@ -263,7 +510,17 @@ impl ContextCatalog {
         let bytes = serde_json::to_vec(&input)
             .map_err(|_| ContextError::InvalidInput)?
             .len() as u64;
-        Ok(self.insert(Snapshot {
+        let (content, chat_owners) = match member {
+            Some(member) => (
+                Content::ChatQuestion {
+                    member: member.into(),
+                    input,
+                },
+                BTreeSet::from([member.into()]),
+            ),
+            None => (Content::Goal(input), BTreeSet::new()),
+        };
+        self.insert(Snapshot {
             meta: SourceMetadata {
                 key,
                 goal_id: self.goal.clone(),
@@ -272,15 +529,49 @@ impl ContextCatalog {
                 bytes,
                 derived_from: vec![],
             },
-            content: Content::Goal(input),
+            content,
             materials: BTreeSet::new(),
-            chat_owners: BTreeSet::new(),
-        }))
+            chat_owners,
+        })
     }
-    /// Register only an explicitly selected snapshot. Stable citation numbers
-    /// are bound to the source ID for this goal and may not be reused for another
-    /// source ID. Updating a clip must create a new version, never edit in place.
-    pub fn register_material(
+    /// Select one immutable record from a parsed complete document.
+    pub fn register_material_record(
+        &mut self,
+        preview: &MaterialPreview,
+        number: usize,
+        citation: u32,
+    ) -> Result<SourceMetadata> {
+        if preview.project_id() != self.project || preview.goal_id() != self.goal {
+            return Err(ContextError::WrongScope);
+        }
+        let record = number
+            .checked_sub(1)
+            .and_then(|i| preview.records().get(i))
+            .ok_or(ContextError::MissingSource)?;
+        let key = record.source_version();
+        self.check_insert(&key)?;
+        let doc_key = (preview.file_id().to_owned(), preview.revision().to_owned());
+        let doc = DocumentRevision {
+            digest: *preview.document_sha256(),
+            format: preview.format(),
+            sensitivity: preview.sensitivity(),
+        };
+        if self.documents.get(&doc_key).is_some_and(|old| old != &doc) {
+            return Err(ContextError::AmbiguousVersion);
+        }
+        let meta = self.insert_material(
+            key,
+            citation,
+            &record.place(),
+            record.raw(),
+            preview.sensitivity(),
+            Some(doc.digest),
+        )?;
+        self.documents.entry(doc_key).or_insert(doc);
+        Ok(meta)
+    }
+    #[cfg(test)]
+    fn register_material(
         &mut self,
         key: SourceVersion,
         citation: u32,
@@ -288,11 +579,22 @@ impl ContextCatalog {
         text: &str,
         sensitivity: Sensitivity,
     ) -> Result<SourceMetadata> {
+        self.insert_material(key, citation, place, text, sensitivity, None)
+    }
+    fn insert_material(
+        &mut self,
+        key: SourceVersion,
+        citation: u32,
+        place: &str,
+        text: &str,
+        sensitivity: Sensitivity,
+        document: Option<[u8; 32]>,
+    ) -> Result<SourceMetadata> {
         self.check_insert(&key)?;
         if citation == 0
             || place.trim().is_empty()
             || text.trim().is_empty()
-            || !valid_text(place, 1_000)
+            || !valid_text(place, 1000)
             || place.chars().any(char::is_control)
             || !valid_text(text, MATERIAL_BUDGET)
         {
@@ -310,9 +612,9 @@ impl ContextCatalog {
             return Err(ContextError::AmbiguousVersion);
         }
         let bytes = format!("[S{citation}] {place}\n{text}").len() as u64;
-        self.citations.insert(citation, key.id.clone());
+        let id = key.id.clone();
         let materials = BTreeSet::from([key.clone()]);
-        Ok(self.insert(Snapshot {
+        let meta = self.insert(Snapshot {
             meta: SourceMetadata {
                 key,
                 goal_id: self.goal.clone(),
@@ -322,13 +624,16 @@ impl ContextCatalog {
                 derived_from: vec![],
             },
             content: Content::Material {
+                document,
                 citation,
                 place: place.into(),
                 text: text.into(),
             },
             materials,
             chat_owners: BTreeSet::new(),
-        }))
+        })?;
+        self.citations.insert(citation, id);
+        Ok(meta)
     }
     fn check_scope(
         &self,
@@ -385,6 +690,17 @@ impl ContextCatalog {
             &request.member_id,
             access,
         )?;
+        let input = match (&self.lookup(&request.input)?.content, request.step) {
+            (Content::Goal(_), Step::Chat) => return Err(ContextError::ChatScope),
+            (Content::Goal(input), _) => input,
+            (Content::ChatQuestion { member, input }, Step::Chat)
+                if member == &request.member_id =>
+            {
+                input
+            }
+            (Content::ChatQuestion { .. }, _) => return Err(ContextError::ChatScope),
+            _ => return Err(ContextError::WrongKind),
+        };
         if request
             .materials
             .len()
@@ -430,15 +746,14 @@ impl ContextCatalog {
         {
             return Err(ContextError::AmbiguousVersion);
         }
-        let Content::Goal(input) = &self.lookup(&request.input)?.content else {
-            return Err(ContextError::WrongKind);
-        };
+
         let mut references = Vec::new();
         for key in &request.materials {
             let Content::Material {
                 citation,
                 place,
                 text,
+                ..
             } = &self.lookup(key)?.content
             else {
                 return Err(ContextError::WrongKind);
@@ -481,6 +796,62 @@ impl ContextCatalog {
             source_bytes,
         })
     }
+    /// Freeze the approved body with explicit task and attempt identity.
+    pub fn prepare_attempt(
+        &self,
+        request: &ContextRequest,
+        access: &ContextAccess,
+        task_id: &str,
+        attempt: u32,
+    ) -> Result<VerifiedContext> {
+        if !valid_id(task_id) || attempt == 0 {
+            return Err(ContextError::InvalidId);
+        }
+        let built = self.build(request, access)?;
+        let wire = built.to_json()?;
+        let body_digest: [u8; 32] = digest::digest(&SHA256, wire.as_bytes())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes");
+        let mut seal = Fingerprint::new(b"awb/verified-attempt/v1");
+        for v in [
+            &self.project,
+            &self.goal,
+            task_id,
+            &built.member,
+            step_name(built.step),
+        ] {
+            seal.text(v);
+        }
+        seal.field(&attempt.to_be_bytes());
+        seal.field(&body_digest);
+        let mut proofs = BTreeMap::new();
+        for key in &built.sources {
+            let fp = self
+                .sources
+                .get(key)
+                .ok_or(ContextError::MissingSource)?
+                .digest;
+            seal.key(key);
+            seal.field(&fp);
+            proofs.insert(key.clone(), fp);
+        }
+        Ok(VerifiedContext {
+            identity: self.identity.clone(),
+            project: self.project.clone(),
+            goal: self.goal.clone(),
+            task: task_id.into(),
+            member: built.member,
+            step: built.step,
+            attempt,
+            keys: built.sources,
+            proofs,
+            material_versions: built.material_versions,
+            wire,
+            body_digest,
+            binding_digest: seal.finish(),
+        })
+    }
     /// A new version can only inherit a context actually built in this catalog.
     /// The trusted caller must use the attempt's precise input, not a freshly
     /// constructed smaller context. Cancellation/lease checking remains external.
@@ -515,7 +886,7 @@ impl ContextCatalog {
             chat_owners.insert(from.member.clone());
         }
         let bytes = format!("#{sequence} {title}（{}）\n{output}", from.member).len() as u64;
-        Ok(self.insert(Snapshot {
+        self.insert(Snapshot {
             meta: SourceMetadata {
                 key,
                 goal_id: self.goal.clone(),
@@ -533,7 +904,7 @@ impl ContextCatalog {
             },
             materials: from.material_versions.clone(),
             chat_owners,
-        }))
+        })
     }
     /// Scope chat context to this exact goal and member. Select one latest work
     /// result and up to five latest chat replies; never cross member or project.
@@ -549,7 +920,8 @@ impl ContextCatalog {
         )?;
         let mut work = Vec::new();
         let mut chat = Vec::new();
-        for (key, snapshot) in &self.sources {
+        for (key, entry) in &self.sources {
+            let snapshot = &entry.data;
             let Content::Output {
                 member,
                 step,
@@ -603,7 +975,7 @@ mod tests {
     }
     fn catalog() -> ContextCatalog {
         let mut c = ContextCatalog::new("project", "goal").unwrap();
-        c.register_goal_input(
+        c.register_common_goal_input(
             key("input"),
             GoalInput {
                 goal: "目标".into(),
@@ -634,6 +1006,101 @@ mod tests {
             materials: materials.iter().map(|x| key(x)).collect(),
             upstream: upstream.iter().map(|x| key(x)).collect(),
         }
+    }
+    #[test]
+    fn parsed_material_is_immutable_scoped_and_exact_body_is_pinned_to_attempt() {
+        use crate::materials::{MaterialInput, parse};
+        let preview = |goal: &'static str, bytes: &'static [u8]| {
+            parse(MaterialInput {
+                project_id: "project",
+                goal_id: goal,
+                file_id: "file",
+                revision: "v1",
+                filename: "notes.txt",
+                sensitivity: Sensitivity::ProjectPrivate,
+                bytes,
+            })
+            .unwrap()
+        };
+        let chosen = preview("goal", b"documented source");
+        let rival = preview("other", b"misdirected bytes");
+        let replaced = preview("goal", b"substituted bytes");
+        let mut c = catalog();
+        assert_eq!(
+            c.register_material_record(&rival, 1, 1),
+            Err(ContextError::WrongScope)
+        );
+        assert_eq!(
+            c.register_material_record(&chosen, 0, 1),
+            Err(ContextError::MissingSource)
+        );
+        let meta = c.register_material_record(&chosen, 1, 1).unwrap();
+        let splice = preview("goal", b"documented source\nadded without new revision");
+        assert_eq!(
+            c.register_material_record(&splice, 2, 2),
+            Err(ContextError::AmbiguousVersion)
+        );
+        assert_eq!(
+            c.register_material_record(&replaced, 1, 1),
+            Err(ContextError::DuplicateSource)
+        );
+        let mut r = request("worker", Step::Work, &[], &[]);
+        r.materials.push(meta.key.clone());
+        let mut a = access("worker", &[]);
+        a.allowed_materials.insert(meta.key.clone());
+        let x = c.prepare_attempt(&r, &a, "task", 1).unwrap();
+        let y = c.prepare_attempt(&r, &a, "task", 2).unwrap();
+        assert_eq!(x.body_sha256(), y.body_sha256());
+        assert_ne!(x.binding_sha256(), y.binding_sha256());
+        assert_eq!(
+            x.body_sha256().as_slice(),
+            digest::digest(&SHA256, x.payload().as_bytes()).as_ref()
+        );
+        assert_eq!(x.payload(), c.build(&r, &a).unwrap().to_json().unwrap());
+        assert!(x.payload().contains("documented source") && !x.payload().contains("substituted"));
+        assert!(!format!("{x:?}").contains("documented"));
+        assert!(matches!(
+            c.prepare_attempt(&r, &a, "task", 0),
+            Err(ContextError::InvalidId)
+        ));
+        assert!(matches!(
+            c.prepare_attempt(&r, &a, "../task", 1),
+            Err(ContextError::InvalidId)
+        ));
+        let source = c.source_registration(&meta.key).unwrap();
+        assert!(x.matches_registration(&source));
+        let mut other = catalog();
+        other.register_material_record(&replaced, 1, 1).unwrap();
+        let rival = other.source_registration(&meta.key).unwrap();
+        assert_eq!(source.metadata(), rival.metadata());
+        assert_ne!(source.content_sha256(), rival.content_sha256());
+        assert!(!x.matches_registration(&rival));
+        assert!(
+            !other
+                .prepare_attempt(&r, &a, "task", 1)
+                .unwrap()
+                .matches_registration(&source)
+        );
+    }
+    #[test]
+    fn unseen_output_suffix_still_changes_the_bound_source_fingerprint() {
+        fn prepare(tail: &str) -> VerifiedContext {
+            let mut c = catalog();
+            let a = access("worker", &[]);
+            let mut r = request("worker", Step::Work, &[], &[]);
+            let base = c.build(&r, &a).unwrap();
+            let full = format!("{}{tail}", "x".repeat(UPSTREAM_BUDGET + 50));
+            c.register_derived(key("reply"), &base, 1, "draft", &full, Sensitivity::Public)
+                .unwrap();
+            r.upstream.push(key("reply"));
+            c.prepare_attempt(&r, &a, "task", 1).unwrap()
+        }
+        let a = prepare("TAIL_a");
+        let b = prepare("TAIL_b");
+        assert!(!a.payload().contains("TAIL_"));
+        assert_eq!(a.payload(), b.payload());
+        assert_eq!(a.body_sha256(), b.body_sha256());
+        assert_ne!(a.binding_sha256(), b.binding_sha256());
     }
     #[test]
     fn deterministic_budget_preserves_short_and_unicode() {
@@ -805,6 +1272,126 @@ mod tests {
         assert!(built.minimum_estimate_bytes().unwrap() >= built.source_bytes());
         assert!(built.to_json().unwrap().contains("目标"));
     }
+    fn question(c: &mut ContextCatalog, id: &str, member: &str) -> SourceVersion {
+        let k = key(id);
+        c.register_chat_input(
+            k.clone(),
+            member,
+            GoalInput {
+                goal: "goal".into(),
+                acceptance: "".into(),
+                request: "private addressed question".into(),
+            },
+            Sensitivity::ProjectPrivate,
+        )
+        .unwrap();
+        k
+    }
+    fn chat_request(member: &str, input: SourceVersion, upstream: &[&str]) -> ContextRequest {
+        let mut r = request(member, Step::Chat, &[], upstream);
+        r.input = input;
+        r
+    }
+    #[test]
+    fn raw_targeted_chat_cannot_use_an_unscoped_input() {
+        let mut c = catalog();
+        let a = access("worker", &[]);
+        assert!(matches!(
+            c.build(&request("worker", Step::Chat, &[], &[]), &a),
+            Err(ContextError::ChatScope)
+        ));
+        let k = question(&mut c, "question", "worker");
+        let q = chat_request("worker", k.clone(), &[]);
+        let built = c.build(&q, &a).unwrap();
+        c.register_derived(
+            key("answer"),
+            &built,
+            1,
+            "answer",
+            "reply",
+            Sensitivity::Public,
+        )
+        .unwrap();
+        assert!(matches!(
+            c.build(
+                &chat_request("other", k.clone(), &[]),
+                &access("other", &[])
+            ),
+            Err(ContextError::ChatScope)
+        ));
+        for step in [
+            Step::Plan,
+            Step::Work,
+            Step::Review,
+            Step::Summary,
+            Step::Revision,
+        ] {
+            let mut r = request("worker", step, &[], &[]);
+            r.input = k.clone();
+            assert!(matches!(c.build(&r, &a), Err(ContextError::ChatScope)));
+            assert!(
+                c.build(&request("worker", step, &[], &["answer"]), &a)
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn targeted_question_is_bound_to_member_purpose_and_version() {
+        let mut c = catalog();
+        let k = question(&mut c, "question", "worker");
+        let mut v = k.clone();
+        v.version = "v2".into();
+        let input = GoalInput {
+            goal: "goal".into(),
+            acceptance: "".into(),
+            request: "another question".into(),
+        };
+        assert_eq!(
+            c.register_common_goal_input(v.clone(), input.clone(), Sensitivity::Public),
+            Err(ContextError::AmbiguousVersion)
+        );
+        assert_eq!(
+            c.register_chat_input(v.clone(), "other", input.clone(), Sensitivity::Public),
+            Err(ContextError::AmbiguousVersion)
+        );
+        assert_eq!(
+            c.register_material(v.clone(), 1, "loc", "text", Sensitivity::Public),
+            Err(ContextError::AmbiguousVersion)
+        );
+        c.register_chat_input(v.clone(), "worker", input, Sensitivity::Public)
+            .unwrap();
+        let a = access("worker", &[]);
+        let first = c.build(&chat_request("worker", k, &[]), &a).unwrap();
+        c.register_derived(
+            key("reply"),
+            &first,
+            1,
+            "reply",
+            "text",
+            Sensitivity::Public,
+        )
+        .unwrap();
+        let next = c.build(&chat_request("worker", v, &["reply"]), &a).unwrap();
+        c.register_derived(key("next"), &next, 2, "next", "text", Sensitivity::Public)
+            .unwrap();
+        let other = question(&mut c, "other-q", "other");
+        assert!(matches!(
+            c.build(
+                &chat_request("other", other, &["next"]),
+                &access("other", &[])
+            ),
+            Err(ContextError::ChatScope)
+        ));
+        let work = c
+            .build(&request("worker", Step::Work, &[], &[]), &a)
+            .unwrap();
+        let mut reclassified = key("next");
+        reclassified.version = "v2".into();
+        assert_eq!(
+            c.register_derived(reclassified, &work, 3, "work", "text", Sensitivity::Public),
+            Err(ContextError::AmbiguousVersion)
+        );
+    }
     #[test]
     fn chat_memory_is_member_scoped_and_limited() {
         let mut c = catalog();
@@ -821,9 +1408,10 @@ mod tests {
             Sensitivity::Public,
         )
         .unwrap();
+        let worker_q = question(&mut c, "worker-q", "worker");
         for n in 2..9 {
             let chat = c
-                .build(&request("worker", Step::Chat, &[], &[]), &a)
+                .build(&chat_request("worker", worker_q.clone(), &[]), &a)
                 .unwrap();
             c.register_derived(
                 key(&format!("chat{n}")),
@@ -836,8 +1424,9 @@ mod tests {
             .unwrap();
         }
         let other = access("other", &[]);
+        let other_q = question(&mut c, "other-q", "other");
         let chat = c
-            .build(&request("other", Step::Chat, &[], &[]), &other)
+            .build(&chat_request("other", other_q, &[]), &other)
             .unwrap();
         c.register_derived(
             key("other-chat"),
@@ -853,7 +1442,7 @@ mod tests {
             ["work", "chat4", "chat5", "chat6", "chat7", "chat8"].map(key)
         );
         assert!(matches!(
-            c.build(&request("worker", Step::Chat, &[], &["other-chat"]), &a),
+            c.build(&chat_request("worker", worker_q, &["other-chat"]), &a),
             Err(ContextError::ChatScope)
         ));
         assert!(matches!(

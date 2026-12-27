@@ -10,7 +10,9 @@
     "allow-run-demo",
     "allow-decide-approval",
     "allow-configure-team",
-    "allow-edit-milestone"
+    "allow-edit-milestone",
+    "allow-execution-command",
+    "allow-mutation-receipt"
   ],
   "platforms": ["windows"]
 }

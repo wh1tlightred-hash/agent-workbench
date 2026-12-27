@@ -5,6 +5,7 @@ import http.client
 import json
 import math
 import os
+import secrets
 import platform
 import socket
 import statistics
@@ -21,10 +22,13 @@ def summarize(values):
             "p95_nearest_rank": v[math.ceil(0.95*len(v))-1], "min": v[0], "max": v[-1]}
 
 
-def request(port, path, payload=None, timeout=15):
+def request(port,path,payload=None,timeout=15,instance=None,client=None,seq=None,team_version=None):
+    if payload is not None and path=="/api/goals":payload=dict(payload,expected_team_version=team_version)
     # One loopback connection per sample, identical from run to run. No proxy.
     body = None if payload is None else json.dumps(payload).encode()
     headers = {} if body is None else {"Content-Type": "application/json"}
+    if body is not None:
+        headers.update({"X-Workbench-Instance":instance,"X-Workbench-Client":client,"X-Workbench-Request-Seq":str(seq)})
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         start = time.perf_counter_ns()
@@ -37,6 +41,10 @@ def request(port, path, payload=None, timeout=15):
         state = json.loads(data)
         if not isinstance(state.get("goals"), list):
             raise ValueError("response is not a Workbench state")
+        if payload is not None:
+            r=state.get("mutation_receipt")
+            if not r or r.get("client_id")!=client or r.get("request_seq")!=seq or r.get("replayed") is not False:
+                raise RuntimeError("Invalid mutation receipt")
         return state, ms, len(data)
     finally:
         conn.close()
@@ -104,8 +112,10 @@ def measurement(binary, prefill, gets, timeout):
             startup = (time.perf_counter_ns()-start)/1e6
             initial = len(state["goals"])
             startup_mem = memory(proc.pid)
+            client=secrets.token_hex(16);seq=1
             for i in range(prefill):
-                state, _, _ = request(port, "/api/goals", {"title":f"bench fixture {i}"},timeout)
+                state, _, _ = request(port, "/api/goals", {"title":f"bench fixture {i}"},timeout,state["workspace_instance"],client,seq,state["team_version"])
+                seq+=1
             if len(state["goals"]) != initial + prefill:
                 raise RuntimeError("fixture cardinality mismatch")
             # GETs see exactly the same state; do not interleave growing DB writes.
@@ -114,12 +124,13 @@ def measurement(binary, prefill, gets, timeout):
                 _, ms, size = request(port, "/api/state", timeout=timeout)
                 get_samples.append(ms)
             prior = {g["id"] for g in state["goals"]}
-            state, create_ms, _ = request(port, "/api/goals", {"title":"Benchmark target"},timeout)
+            state, create_ms, _ = request(port, "/api/goals", {"title":"Benchmark target"},timeout,state["workspace_instance"],client,seq,state["team_version"])
+            seq+=1
             added = [g for g in state["goals"] if g["id"] not in prior]
             if len(added) != 1:
                 raise RuntimeError("create did not add one goal")
             gid = added[0]["id"]
-            done, run_ms, _ = request(port, "/api/demo/run", {"goal_id":gid},timeout)
+            done, run_ms, _ = request(port, "/api/demo/run", {"goal_id":gid},timeout,state["workspace_instance"],client,seq,state["team_version"])
             goal = next(g for g in done["goals"] if g["id"]==gid)
             jobs = goal.get("jobs", [])
             if len(jobs)!=5 or goal["status"]!="done" or any(j.get("state")!="done" for j in jobs):

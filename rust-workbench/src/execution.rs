@@ -16,7 +16,11 @@
 
 use crate::scheduler::{self, Job, JobId, Lease, Phase, ScheduleError};
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, error::Error, fmt};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    error::Error,
+    fmt,
+};
 
 pub const MAX_JOBS: usize = 512;
 pub const MAX_COMMANDS: usize = 64;
@@ -341,6 +345,281 @@ fn is_pristine(job: &Job) -> bool {
     job.state == Phase::Queued && job.attempt == 0 && job.output.is_empty() && job.error.is_empty()
 }
 
+// This witness validates the bounded semantic history, not cryptographic
+// authenticity. Full histories replay exactly from pristine states; a
+// truncated suffix is checked backward using possible predecessor phases.
+const QUEUED: u8 = 1;
+const RUNNING: u8 = 2;
+const DONE: u8 = 4;
+const FAILED: u8 = 8;
+const STOPPED: u8 = 16;
+const FALSE: u8 = 1;
+const TRUE: u8 = 2;
+const INTERRUPTED: &str = "上次执行中断，确认后可以重试。";
+
+fn phase_bit(p: Phase) -> u8 {
+    match p {
+        Phase::Queued => QUEUED,
+        Phase::Running => RUNNING,
+        Phase::Done => DONE,
+        Phase::Failed => FAILED,
+        Phase::Stopped => STOPPED,
+    }
+}
+/// Match scheduler::complete's actual compact result, including trimmed
+/// success text and its fail-closed treatment of empty output.
+fn completion_projection(c: &Completion) -> (Phase, &str, &str) {
+    match c {
+        Completion::Success { output } if !output.trim().is_empty() => {
+            (Phase::Done, output.trim(), "")
+        }
+        Completion::Success { .. } => (Phase::Failed, "", "返回内容为空或超过 64000 字。"),
+        Completion::Failure { error } => (Phase::Failed, "", error),
+    }
+}
+fn witness(ok: bool) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(ExecutionError::InvalidSnapshot)
+    }
+}
+fn narrow(value: &mut u8, allowed: u8) -> Result<()> {
+    *value &= allowed;
+    witness(*value != 0)
+}
+#[derive(Clone, Copy)]
+struct HistoricalJob {
+    phases: u8,
+    attempt: u32,
+}
+/// A bounded set of possible total RUNNING counts at one historical
+/// boundary. Per-job masks alone can pick different occupying jobs at two
+/// consecutive events. Carry this count across the actual transitions so an
+/// empty claim, pause, resume or retry cannot invent a released slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RunningWitness(u16);
+impl RunningWitness {
+    fn any(capacity: usize) -> Self {
+        // scheduler::MAX_PARALLELISM is 8; all counts fit in nine bits.
+        debug_assert!(capacity <= scheduler::MAX_PARALLELISM);
+        Self((1u16 << (capacity + 1)) - 1)
+    }
+    fn exact(count: usize) -> Self {
+        debug_assert!(count <= scheduler::MAX_PARALLELISM);
+        Self(1u16 << count)
+    }
+    fn intersect(&mut self, other: Self) -> Result<()> {
+        self.0 &= other.0;
+        witness(self.0 != 0)
+    }
+    fn restrict(&mut self, min: usize, max: usize) -> Result<()> {
+        witness(min <= max && min <= scheduler::MAX_PARALLELISM)?;
+        let max = max.min(scheduler::MAX_PARALLELISM);
+        let mut bits = 0;
+        for n in min..=max {
+            bits |= 1u16 << n;
+        }
+        self.intersect(Self(bits))
+    }
+    fn min(self) -> usize {
+        debug_assert!(self.0 != 0);
+        self.0.trailing_zeros() as usize
+    }
+    fn max(self) -> usize {
+        debug_assert!(self.0 != 0);
+        u16::BITS as usize - 1 - self.0.leading_zeros() as usize
+    }
+    /// Translate surviving counts by actual event deltas. Stop may release
+    /// one running slot or stop a queued job, so it has two candidates.
+    fn translate(&mut self, deltas: &[isize], capacity: usize) -> Result<()> {
+        let mut bits = 0;
+        for n in 0..=capacity {
+            if self.0 & (1u16 << n) == 0 {
+                continue;
+            }
+            for &delta in deltas {
+                if let Some(next) = n.checked_add_signed(delta).filter(|&v| v <= capacity) {
+                    bits |= 1u16 << next;
+                }
+            }
+        }
+        self.0 = bits;
+        witness(bits != 0)
+    }
+}
+
+struct HistoryGraph {
+    indexes: BTreeMap<JobId, usize>,
+    depends: Vec<Vec<usize>>,
+    order: Vec<usize>,
+}
+impl HistoryGraph {
+    fn new(jobs: &[Job]) -> Self {
+        let indexes: BTreeMap<_, _> = jobs.iter().enumerate().map(|(i, j)| (j.id, i)).collect();
+        let depends = jobs
+            .iter()
+            .map(|j| j.depends.iter().map(|id| indexes[id]).collect())
+            .collect();
+        let mut order: Vec<_> = (0..jobs.len()).collect();
+        order.sort_unstable_by_key(|&i| (jobs[i].step != scheduler::Step::Chat, jobs[i].id));
+        Self {
+            indexes,
+            depends,
+            order,
+        }
+    }
+    fn index(&self, id: JobId) -> usize {
+        self.indexes[&id]
+    }
+    fn dependencies_done(&self, state: &[HistoricalJob], i: usize) -> bool {
+        self.depends[i].iter().all(|&d| state[d].phases == DONE)
+    }
+    fn require_dependencies(&self, state: &mut [HistoricalJob], i: usize) -> Result<()> {
+        for &d in &self.depends[i] {
+            narrow(&mut state[d].phases, DONE)?;
+        }
+        Ok(())
+    }
+    /// At every witnessed point, known running/done jobs require complete
+    /// prerequisites; queued/failed/stopped ambiguity is handled conservatively.
+    fn consistent(&self, state: &mut [HistoricalJob], capacity: usize) -> Result<()> {
+        // Repeat only while bits are removed (bounded by 5 phases/job).
+        loop {
+            let before: u32 = state.iter().map(|j| j.phases.count_ones()).sum();
+            for i in 0..state.len() {
+                if state[i].attempt == 0 {
+                    narrow(&mut state[i].phases, QUEUED | STOPPED)?;
+                }
+                if state[i].attempt == u32::MAX {
+                    // Retry refuses exhausted stopped/failed jobs. A claim
+                    // can reach MAX only in a running/terminal phase.
+                    narrow(&mut state[i].phases, !QUEUED)?;
+                }
+                if self.depends[i].iter().any(|&d| state[d].phases & DONE == 0) {
+                    narrow(&mut state[i].phases, !(RUNNING | DONE))?;
+                }
+                if state[i].phases & !(RUNNING | DONE) == 0 {
+                    self.require_dependencies(state, i)?;
+                }
+            }
+            let definite_running = state.iter().filter(|j| j.phases == RUNNING).count();
+            witness(definite_running <= capacity)?;
+            if definite_running == capacity {
+                for job in state.iter_mut().filter(|j| j.phases != RUNNING) {
+                    narrow(&mut job.phases, !RUNNING)?;
+                }
+            }
+            if before == state.iter().map(|j| j.phases.count_ones()).sum::<u32>() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Propagate count and per-job phase constraints until neither shrinks.
+    /// This cannot fabricate a count when multiple stopped predecessors are
+    /// ambiguous. At most 5 bits/job plus 9 count bits are removed.
+    fn constrain_running(
+        &self,
+        state: &mut [HistoricalJob],
+        occupied: &mut RunningWitness,
+        capacity: usize,
+    ) -> Result<()> {
+        loop {
+            let before: u32 = state.iter().map(|j| j.phases.count_ones()).sum();
+            let counts_before = *occupied;
+            self.consistent(state, capacity)?;
+            let definite = state.iter().filter(|j| j.phases == RUNNING).count();
+            let possible = state.iter().filter(|j| j.phases & RUNNING != 0).count();
+            occupied.restrict(definite, possible.min(capacity))?;
+            if occupied.max() == definite {
+                for job in state.iter_mut().filter(|j| j.phases != RUNNING) {
+                    narrow(&mut job.phases, !RUNNING)?;
+                }
+            }
+            if occupied.min() == possible {
+                for job in state.iter_mut().filter(|j| j.phases & RUNNING != 0) {
+                    narrow(&mut job.phases, RUNNING)?;
+                }
+            }
+            if before == state.iter().map(|j| j.phases.count_ones()).sum::<u32>()
+                && counts_before == *occupied
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Constrain one valid pre-claim witness. Treat QUEUED|RUNNING as a
+    /// possible occupied slot, never as a definite free slot. Conversely a
+    /// full definite wave rules out all other possible running jobs.
+    /// The deterministic ready prefix matters independently of the cap.
+    fn constrain_claim(
+        &self,
+        state: &mut [HistoricalJob],
+        leases: &[Lease],
+        offered_slots: Option<usize>,
+        capacity: usize,
+        occupied: &mut RunningWitness,
+    ) -> Result<()> {
+        let selected: Vec<_> = leases.iter().map(|l| self.index(l.id)).collect();
+        let max_pre_running = capacity
+            .checked_sub(selected.len())
+            .ok_or(ExecutionError::InvalidSnapshot)?;
+        witness(offered_slots.is_none_or(|slots| selected.len() <= slots))?;
+        occupied.restrict(0, max_pre_running)?;
+        for &idx in &selected {
+            narrow(&mut state[idx].phases, QUEUED)?;
+            self.require_dependencies(state, idx)?;
+        }
+        loop {
+            let before: u32 = state.iter().map(|j| j.phases.count_ones()).sum();
+            let counts_before = *occupied;
+            self.constrain_running(state, occupied, capacity)?;
+            let mut next = selected.iter().copied().peekable();
+            let mut omitted_ready = false;
+            let mut after_prefix = Vec::new();
+            for idx in self.order.iter().copied() {
+                if next.peek() == Some(&idx) {
+                    next.next();
+                } else if next.peek().is_some() {
+                    // An omitted higher-priority job cannot be ready if a
+                    // lower-priority one was selected.
+                    if self.dependencies_done(state, idx) {
+                        narrow(&mut state[idx].phases, !QUEUED)?;
+                    }
+                } else {
+                    after_prefix.push(idx);
+                    if state[idx].phases == QUEUED && self.dependencies_done(state, idx) {
+                        omitted_ready = true;
+                    }
+                }
+            }
+            witness(next.next().is_none())?;
+            // Host offering more slots while a known-ready job is omitted
+            // proves that the local cap was exactly full after this claim.
+            // Keep the proof as a count even if no one job can be singled out.
+            if offered_slots.is_some_and(|slots| slots > selected.len()) {
+                if omitted_ready {
+                    occupied.intersect(RunningWitness::exact(max_pre_running))?;
+                } else if occupied.max() < max_pre_running {
+                    for idx in after_prefix {
+                        if self.dependencies_done(state, idx) {
+                            narrow(&mut state[idx].phases, !QUEUED)?;
+                        }
+                    }
+                }
+            }
+            self.constrain_running(state, occupied, capacity)?;
+            if before == state.iter().map(|j| j.phases.count_ones()).sum::<u32>()
+                && counts_before == *occupied
+            {
+                return Ok(());
+            }
+        }
+    }
+}
+
 impl Execution {
     pub fn new(scope: Scope, jobs: Vec<Job>, capacity: usize) -> Result<Self> {
         scope.validate()?;
@@ -382,6 +661,12 @@ impl Execution {
     }
     pub fn events(&self) -> &VecDeque<Event> {
         &self.events
+    }
+    pub(crate) fn recorded_command(&self, id: u64) -> Option<&Command> {
+        self.commands
+            .iter()
+            .find(|record| record.id == id)
+            .map(|record| &record.command)
     }
     pub fn next_command_id(&self) -> Result<u64> {
         self.last_command_id
@@ -506,27 +791,514 @@ impl Execution {
                 return Err(ExecutionError::InvalidSnapshot);
             }
         }
-        if !self.started && self.events.iter().any(|event| !matches!(&event.kind, EventKind::Recovered { stopped, paused: false } if stopped.is_empty())) {
-            return Err(ExecutionError::InvalidSnapshot);
-        }
+        let graph = HistoryGraph::new(&self.jobs);
         if self.last_command_id <= MAX_EVENTS as u64 {
-            // In a full event history, Start must have occurred exactly once if
-            // the state has started; only Recover is permitted before Start.
-            let mut seen_start = false;
-            for event in &self.events {
-                if matches!(event.kind, EventKind::Started) && !seen_start {
-                    seen_start = true;
-                } else if matches!(event.kind, EventKind::Started)
-                    || (!seen_start && !matches!(event.kind, EventKind::Recovered { .. }))
-                {
-                    return Err(ExecutionError::InvalidSnapshot);
+            self.validate_full_history(&graph)
+        } else {
+            self.validate_retained_tail(&graph)
+        }
+    }
+
+    fn retained_command(&self, event_index: usize) -> Option<&Command> {
+        event_index
+            .checked_sub(self.events.len() - self.commands.len())
+            .and_then(|i| self.commands.get(i))
+            .map(|r| &r.command)
+    }
+
+    fn validate_full_history(&self, graph: &HistoryGraph) -> Result<()> {
+        let mut history = vec![
+            HistoricalJob {
+                phases: QUEUED,
+                attempt: 0
+            };
+            self.jobs.len()
+        ];
+        let mut known_output: Vec<Option<&str>> = vec![Some(""); self.jobs.len()];
+        let mut known_error = known_output.clone();
+        let (mut started, mut paused) = (false, false);
+        for (i, event) in self.events.iter().enumerate() {
+            let command = self.retained_command(i);
+            let finished = history.iter().all(|j| j.phases == DONE);
+            witness(
+                started || matches!(event.kind, EventKind::Started | EventKind::Recovered { .. }),
+            )?;
+            match &event.kind {
+                EventKind::Started => {
+                    witness(!started)?;
+                    started = true;
+                }
+                EventKind::Claimed { leases } => {
+                    witness(!paused && !finished)?;
+                    let running = history.iter().filter(|j| j.phases == RUNNING).count();
+                    let ready: Vec<_> = graph
+                        .order
+                        .iter()
+                        .copied()
+                        .filter(|&idx| {
+                            history[idx].phases == QUEUED && graph.dependencies_done(&history, idx)
+                        })
+                        .take(self.capacity.saturating_sub(running))
+                        .collect();
+                    witness(leases.len() <= ready.len())?;
+                    if let Some(Command::ClaimReady { available_slots }) = command {
+                        witness(leases.len() == ready.len().min(*available_slots))?;
+                    }
+                    for (&idx, lease) in ready.iter().zip(leases) {
+                        let job = &mut history[idx];
+                        witness(
+                            self.jobs[idx].id == lease.id
+                                && job.attempt.checked_add(1) == Some(lease.attempt),
+                        )?;
+                        *job = HistoricalJob {
+                            phases: RUNNING,
+                            attempt: lease.attempt,
+                        };
+                        known_output[idx] = Some("");
+                        known_error[idx] = Some("");
+                    }
+                }
+                EventKind::Completed { lease, state } => {
+                    let idx = graph.index(lease.id);
+                    let job = &mut history[idx];
+                    witness(job.phases == RUNNING && job.attempt == lease.attempt)?;
+                    job.phases = phase_bit(*state);
+                    match command {
+                        Some(Command::Complete { completion, .. }) => {
+                            let (expected, output, error) = completion_projection(completion);
+                            witness(*state == expected)?;
+                            known_output[idx] = Some(output);
+                            known_error[idx] = Some(error);
+                        }
+                        _ => {
+                            known_output[idx] = if *state == Phase::Done {
+                                None
+                            } else {
+                                Some("")
+                            };
+                            known_error[idx] = if *state == Phase::Failed {
+                                None
+                            } else {
+                                Some("")
+                            };
+                        }
+                    }
+                }
+                EventKind::Paused => {
+                    witness(!paused && !finished)?;
+                    paused = true;
+                }
+                EventKind::Resumed => {
+                    witness(paused && !finished)?;
+                    paused = false;
+                }
+                EventKind::Stopped { job_id } => {
+                    let idx = graph.index(*job_id);
+                    witness(matches!(history[idx].phases, QUEUED | RUNNING))?;
+                    history[idx].phases = STOPPED;
+                    known_output[idx] = Some("");
+                    known_error[idx] = match command {
+                        Some(Command::Stop { reason, .. }) => Some(reason),
+                        _ => None,
+                    };
+                }
+                EventKind::Retried { job_id } => {
+                    let idx = graph.index(*job_id);
+                    witness(
+                        matches!(history[idx].phases, FAILED | STOPPED)
+                            && history[idx].attempt < u32::MAX,
+                    )?;
+                    history[idx].phases = QUEUED;
+                    known_output[idx] = Some("");
+                    known_error[idx] = Some("");
+                }
+                EventKind::Recovered {
+                    stopped,
+                    paused: after,
+                } => {
+                    let mut expected: Vec<_> = history
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, j)| j.phases == RUNNING)
+                        .map(|(idx, _)| self.jobs[idx].id)
+                        .collect();
+                    expected.sort_unstable();
+                    witness(&expected == stopped)?;
+                    paused |=
+                        started && history.iter().any(|j| matches!(j.phases, QUEUED | RUNNING));
+                    witness(paused == *after)?;
+                    for id in stopped {
+                        let idx = graph.index(*id);
+                        history[idx].phases = STOPPED;
+                        known_output[idx] = Some("");
+                        known_error[idx] = Some(INTERRUPTED);
+                    }
                 }
             }
-            if seen_start != self.started {
-                return Err(ExecutionError::InvalidSnapshot);
-            }
+        }
+        witness(self.started == started && self.paused == paused)?;
+        for (idx, job) in self.jobs.iter().enumerate() {
+            witness(
+                history[idx].attempt == job.attempt && history[idx].phases == phase_bit(job.state),
+            )?;
+            witness(
+                known_output[idx].is_none_or(|v| v == job.output)
+                    && known_error[idx].is_none_or(|v| v == job.error),
+            )?;
         }
         Ok(())
+    }
+
+    fn validate_retained_tail(&self, graph: &HistoryGraph) -> Result<()> {
+        let mut history: Vec<_> = self
+            .jobs
+            .iter()
+            .map(|j| HistoricalJob {
+                phases: phase_bit(j.state),
+                attempt: j.attempt,
+            })
+            .collect();
+        let mut current_payload = vec![true; history.len()];
+        let mut started = self.started;
+        let mut paused = if self.paused { TRUE } else { FALSE };
+        let mut occupied = RunningWitness::exact(self.running_count());
+        let mut count_boundaries = vec![RunningWitness::any(self.capacity); self.events.len() + 1];
+        count_boundaries[self.events.len()] = occupied;
+        for (i, event) in self.events.iter().enumerate().rev() {
+            graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+            count_boundaries[i + 1].intersect(occupied)?;
+            let after_event = occupied;
+            let command = self.retained_command(i);
+            witness(started || matches!(event.kind, EventKind::Recovered { .. }))?;
+            match &event.kind {
+                EventKind::Started => {
+                    witness(started)?;
+                    started = false;
+                    occupied.intersect(RunningWitness::exact(0))?;
+                    narrow(&mut paused, FALSE)?;
+                    for j in &mut history {
+                        witness(j.attempt == 0)?;
+                        narrow(&mut j.phases, QUEUED)?;
+                    }
+                }
+                EventKind::Claimed { leases } => {
+                    narrow(&mut paused, FALSE)?;
+                    witness(history.iter().any(|j| j.phases != DONE))?;
+                    for lease in leases {
+                        let idx = graph.index(lease.id);
+                        witness(history[idx].attempt == lease.attempt)?;
+                        narrow(&mut history[idx].phases, RUNNING)?;
+                        graph.require_dependencies(&mut history, idx)?;
+                        history[idx].phases = QUEUED;
+                        history[idx].attempt = history[idx]
+                            .attempt
+                            .checked_sub(1)
+                            .ok_or(ExecutionError::InvalidSnapshot)?;
+                        current_payload[idx] = false;
+                    }
+                    let offered = match command {
+                        Some(Command::ClaimReady { available_slots }) => Some(*available_slots),
+                        _ => None,
+                    };
+                    occupied.translate(&[-(leases.len() as isize)], self.capacity)?;
+                    graph.constrain_claim(
+                        &mut history,
+                        leases,
+                        offered,
+                        self.capacity,
+                        &mut occupied,
+                    )?;
+                }
+                EventKind::Completed { lease, state } => {
+                    let idx = graph.index(lease.id);
+                    witness(history[idx].attempt == lease.attempt)?;
+                    narrow(&mut history[idx].phases, phase_bit(*state))?;
+                    if let Some(Command::Complete { completion, .. }) = command {
+                        let (expected, output, error) = completion_projection(completion);
+                        witness(*state == expected)?;
+                        if current_payload[idx] {
+                            witness(
+                                self.jobs[idx].output == output && self.jobs[idx].error == error,
+                            )?;
+                        }
+                    }
+                    history[idx].phases = RUNNING;
+                    occupied.translate(&[1], self.capacity)?;
+                    graph.require_dependencies(&mut history, idx)?;
+                    current_payload[idx] = false;
+                }
+                EventKind::Paused => {
+                    witness(history.iter().any(|j| j.phases != DONE))?;
+                    narrow(&mut paused, TRUE)?;
+                    paused = FALSE;
+                }
+                EventKind::Resumed => {
+                    witness(history.iter().any(|j| j.phases != DONE))?;
+                    narrow(&mut paused, FALSE)?;
+                    paused = TRUE;
+                }
+                EventKind::Stopped { job_id } => {
+                    let idx = graph.index(*job_id);
+                    narrow(&mut history[idx].phases, STOPPED)?;
+                    if current_payload[idx] {
+                        if let Some(Command::Stop { reason, .. }) = command {
+                            witness(&self.jobs[idx].error == reason)?;
+                        }
+                    }
+                    history[idx].phases = if history[idx].attempt == 0 {
+                        QUEUED
+                    } else {
+                        QUEUED | RUNNING
+                    };
+                    let deltas: &[isize] = if history[idx].attempt == 0 {
+                        &[0]
+                    } else if history[idx].attempt == u32::MAX {
+                        &[1]
+                    } else {
+                        &[0, 1]
+                    };
+                    occupied.translate(deltas, self.capacity)?;
+                    current_payload[idx] = false;
+                }
+                EventKind::Retried { job_id } => {
+                    let idx = graph.index(*job_id);
+                    narrow(&mut history[idx].phases, QUEUED)?;
+                    witness(history[idx].attempt < u32::MAX)?;
+                    history[idx].phases = if history[idx].attempt == 0 {
+                        STOPPED
+                    } else {
+                        STOPPED | FAILED
+                    };
+                    current_payload[idx] = false;
+                }
+                EventKind::Recovered {
+                    stopped,
+                    paused: after,
+                } => {
+                    narrow(&mut paused, if *after { TRUE } else { FALSE })?;
+                    occupied.intersect(RunningWitness::exact(0))?;
+                    occupied = RunningWitness::exact(stopped.len());
+                    witness(stopped.windows(2).all(|pair| pair[0] < pair[1]))?;
+                    if !started {
+                        witness(stopped.is_empty() && !*after)?;
+                        for j in &mut history {
+                            witness(j.attempt == 0)?;
+                            narrow(&mut j.phases, QUEUED)?;
+                        }
+                    } else {
+                        // No job may be running immediately after recovery.
+                        for j in &mut history {
+                            narrow(&mut j.phases, !RUNNING)?;
+                        }
+                        for id in stopped {
+                            witness(*after)?;
+                            let idx = graph.index(*id);
+                            narrow(&mut history[idx].phases, STOPPED)?;
+                            if current_payload[idx] {
+                                witness(self.jobs[idx].error == INTERRUPTED)?;
+                            }
+                            history[idx].phases = RUNNING;
+                            current_payload[idx] = false;
+                        }
+                        if !*after {
+                            // If recovery didn't pause, no queued/interrupted
+                            // jobs could have existed and it was not paused.
+                            for j in &mut history {
+                                narrow(&mut j.phases, !(QUEUED | RUNNING))?;
+                            }
+                            paused = FALSE;
+                        } else if history.iter().any(|j| j.phases & (QUEUED | RUNNING) != 0) {
+                            paused = TRUE | FALSE;
+                        } else {
+                            paused = TRUE;
+                        }
+                    }
+                }
+            }
+            graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+            if let EventKind::Stopped { job_id } = &event.kind {
+                // If dependency/count propagation fixes the stopped
+                // job's prior phase, retain the exact corresponding delta.
+                let mut refined = after_event;
+                let deltas: &[isize] = match history[graph.index(*job_id)].phases {
+                    QUEUED => &[0],
+                    RUNNING => &[1],
+                    _ => &[0, 1],
+                };
+                refined.translate(deltas, self.capacity)?;
+                occupied.intersect(refined)?;
+                graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+            }
+            count_boundaries[i] = occupied;
+        }
+        // The unknown prefix must have enough commands to account for the
+        // surviving attempts. It cannot fabricate future work or a start.
+        let prefix = self.last_command_id - self.events.len() as u64;
+        if !started {
+            narrow(&mut paused, FALSE)?;
+            for j in &mut history {
+                witness(j.attempt == 0)?;
+                narrow(&mut j.phases, QUEUED)?;
+            }
+        } else {
+            witness(prefix > 0)?;
+            witness(history.iter().all(|j| u64::from(j.attempt) <= prefix))?;
+            let total: u128 = history.iter().map(|j| u128::from(j.attempt)).sum();
+            witness(total <= u128::from(prefix) * self.capacity as u128)?;
+        }
+        // Reverse analysis is deliberately conservative where an action can
+        // have two predecessors. Replaying the bounded suffix forwards
+        // propagates exact phases from earlier retained claims/retries to
+        // later capacity checks, ruling out impossible correlated waves.
+        self.validate_tail_forward(graph, history, started, paused, occupied, &count_boundaries)
+    }
+
+    fn validate_tail_forward(
+        &self,
+        graph: &HistoryGraph,
+        mut history: Vec<HistoricalJob>,
+        mut started: bool,
+        mut paused: u8,
+        mut occupied: RunningWitness,
+        count_boundaries: &[RunningWitness],
+    ) -> Result<()> {
+        for (i, event) in self.events.iter().enumerate() {
+            occupied.intersect(count_boundaries[i])?;
+            graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+            witness(
+                started || matches!(event.kind, EventKind::Started | EventKind::Recovered { .. }),
+            )?;
+            match &event.kind {
+                EventKind::Started => {
+                    witness(!started)?;
+                    occupied.intersect(RunningWitness::exact(0))?;
+                    narrow(&mut paused, FALSE)?;
+                    for job in &mut history {
+                        witness(job.attempt == 0)?;
+                        narrow(&mut job.phases, QUEUED)?;
+                    }
+                    started = true;
+                }
+                EventKind::Claimed { leases } => {
+                    narrow(&mut paused, FALSE)?;
+                    witness(history.iter().any(|j| j.phases != DONE))?;
+                    let offered = match self.retained_command(i) {
+                        Some(Command::ClaimReady { available_slots }) => Some(*available_slots),
+                        _ => None,
+                    };
+                    graph.constrain_claim(
+                        &mut history,
+                        leases,
+                        offered,
+                        self.capacity,
+                        &mut occupied,
+                    )?;
+                    for lease in leases {
+                        let job = &mut history[graph.index(lease.id)];
+                        witness(job.attempt.checked_add(1) == Some(lease.attempt))?;
+                        job.attempt = lease.attempt;
+                        job.phases = RUNNING;
+                    }
+                    occupied.translate(&[leases.len() as isize], self.capacity)?;
+                }
+                EventKind::Completed { lease, state } => {
+                    let idx = graph.index(lease.id);
+                    witness(history[idx].attempt == lease.attempt)?;
+                    narrow(&mut history[idx].phases, RUNNING)?;
+                    graph.require_dependencies(&mut history, idx)?;
+                    graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+                    history[idx].phases = phase_bit(*state);
+                    occupied.translate(&[-1], self.capacity)?;
+                }
+                EventKind::Stopped { job_id } => {
+                    let idx = graph.index(*job_id);
+                    narrow(&mut history[idx].phases, QUEUED | RUNNING)?;
+                    graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+                    let deltas: &[isize] = match history[idx].phases {
+                        QUEUED => &[0],
+                        RUNNING => &[-1],
+                        _ => &[0, -1],
+                    };
+                    occupied.translate(deltas, self.capacity)?;
+                    history[idx].phases = STOPPED;
+                }
+                EventKind::Retried { job_id } => {
+                    let job = &mut history[graph.index(*job_id)];
+                    witness(job.attempt < u32::MAX)?;
+                    narrow(&mut job.phases, STOPPED | FAILED)?;
+                    job.phases = QUEUED;
+                }
+                EventKind::Paused => {
+                    witness(history.iter().any(|j| j.phases != DONE))?;
+                    narrow(&mut paused, FALSE)?;
+                    paused = TRUE;
+                }
+                EventKind::Resumed => {
+                    witness(history.iter().any(|j| j.phases != DONE))?;
+                    narrow(&mut paused, TRUE)?;
+                    paused = FALSE;
+                }
+                EventKind::Recovered {
+                    stopped,
+                    paused: after,
+                } => {
+                    occupied.intersect(RunningWitness::exact(stopped.len()))?;
+                    if !started {
+                        witness(stopped.is_empty() && !*after)?;
+                        narrow(&mut paused, FALSE)?;
+                        for j in &mut history {
+                            witness(j.attempt == 0)?;
+                            narrow(&mut j.phases, QUEUED)?;
+                        }
+                    } else {
+                        // The stopped list is exhaustive, not a sample of
+                        // running jobs. Preserve queued/other possibilities.
+                        for (idx, job) in history.iter_mut().enumerate() {
+                            let stopped_here = stopped.binary_search(&self.jobs[idx].id).is_ok();
+                            narrow(
+                                &mut job.phases,
+                                if stopped_here { RUNNING } else { !RUNNING },
+                            )?;
+                        }
+                        graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+                        if *after {
+                            if paused & TRUE == 0 {
+                                let mut candidates = history
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, j)| j.phases & (QUEUED | RUNNING) != 0)
+                                    .map(|(idx, _)| idx);
+                                let first =
+                                    candidates.next().ok_or(ExecutionError::InvalidSnapshot)?;
+                                if candidates.next().is_none() {
+                                    narrow(&mut history[first].phases, QUEUED | RUNNING)?;
+                                }
+                            }
+                        } else {
+                            narrow(&mut paused, FALSE)?;
+                            for j in &mut history {
+                                narrow(&mut j.phases, !(QUEUED | RUNNING))?;
+                            }
+                        }
+                        for id in stopped {
+                            history[graph.index(*id)].phases = STOPPED;
+                        }
+                        paused = if *after { TRUE } else { FALSE };
+                    }
+                    occupied = RunningWitness::exact(0);
+                }
+            }
+            occupied.intersect(count_boundaries[i + 1])?;
+            graph.constrain_running(&mut history, &mut occupied, self.capacity)?;
+        }
+        witness(started == self.started)?;
+        narrow(&mut paused, if self.paused { TRUE } else { FALSE })?;
+        for (idx, job) in self.jobs.iter().enumerate() {
+            witness(history[idx].attempt == job.attempt)?;
+            narrow(&mut history[idx].phases, phase_bit(job.state))?;
+        }
+        occupied.intersect(RunningWitness::exact(self.running_count()))?;
+        graph.constrain_running(&mut history, &mut occupied, self.capacity)
     }
 
     /// Prepare the new state without modifying the current committed state.
@@ -1161,6 +1933,416 @@ mod tests {
     }
 
     #[test]
+    fn full_history_rejects_forged_attempts_claim_prefix_and_payload() {
+        let mut state = Execution::new(
+            scope(),
+            vec![
+                Job::new(1, Step::Work, vec![]),
+                Job::new(2, Step::Work, vec![]),
+            ],
+            2,
+        )
+        .unwrap();
+        state.apply(req(1, Command::Start)).unwrap();
+        let Disposition::Applied(r) = state
+            .apply(req(2, Command::ClaimReady { available_slots: 1 }))
+            .unwrap()
+        else {
+            panic!("claim")
+        };
+        let saved = serde_json::to_value(&state).unwrap();
+        let mut forged = saved.clone();
+        forged["jobs"][0]["attempt"] = 2.into();
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+        let mut forged = saved;
+        forged["events"][1]["kind"]["leases"][0]["id"] = 2.into();
+        forged["jobs"][0]["state"] = "queued".into();
+        forged["jobs"][0]["attempt"] = 0.into();
+        forged["jobs"][1]["state"] = "running".into();
+        forged["jobs"][1]["attempt"] = 1.into();
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+        state
+            .apply(req(
+                3,
+                Command::Complete {
+                    lease: r.claims[0].clone(),
+                    completion: Completion::Success {
+                        output: "observed".into(),
+                    },
+                },
+            ))
+            .unwrap();
+        let mut forged = serde_json::to_value(&state).unwrap();
+        forged["jobs"][0]["output"] = "forged".into();
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+    }
+
+    // Review P1: the first truncation occurs just after a stop, whose
+    // reverse predecessor can be queued OR running. Only one target slot
+    // was free at event 256 even though the project offered two slots.
+    fn rolling_stop_boundary() -> Execution {
+        let mut state = Execution::new(
+            scope(),
+            (1..=4).map(|id| Job::new(id, Step::Work, vec![])).collect(),
+            2,
+        )
+        .unwrap();
+        run(&mut state, Command::Start);
+        for _ in 2..=253 {
+            assert!(claim(&mut state, 0).is_empty());
+        }
+        let first = claim(&mut state, 2);
+        assert_eq!(
+            first.iter().map(|l| l.lease.id).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        run(&mut state, ok(first[0].clone()));
+        let next = claim(&mut state, 2);
+        assert_eq!(next.iter().map(|l| l.lease.id).collect::<Vec<_>>(), vec![3]);
+        assert_eq!(state.last_command_id(), MAX_EVENTS as u64);
+        state
+    }
+
+    #[test]
+    fn first_rolling_stop_does_not_invent_capacity_for_prior_claim() {
+        let mut state = rolling_stop_boundary();
+        let receipt = run(
+            &mut state,
+            Command::Stop {
+                job_id: 2,
+                reason: "review reproduction".into(),
+            },
+        );
+        assert_eq!(receipt.event.id, MAX_EVENTS as u64 + 1);
+        assert_eq!(state.jobs()[1].state, Phase::Stopped);
+        assert_eq!(state.jobs()[2].state, Phase::Running);
+        assert_eq!(state.jobs()[3].state, Phase::Queued);
+        assert_eq!(
+            serde_json::from_value::<Execution>(serde_json::to_value(&state).unwrap()).unwrap(),
+            state
+        );
+        let old = ScopedLease {
+            scope: scope(),
+            lease: Lease { id: 2, attempt: 1 },
+        };
+        run(&mut state, Command::Recover);
+        assert_eq!(state.running_count(), 0);
+        assert_eq!(state.status(), RunStatus::Paused);
+        reject(
+            &mut state,
+            req(MAX_EVENTS as u64 + 3, ok(old)),
+            ExecutionError::Scheduler(ScheduleError::StaleLease(Lease { id: 2, attempt: 1 })),
+        );
+    }
+
+    #[test]
+    fn rolling_stop_rejects_forged_underclaim_and_overclaim() {
+        let mut state = rolling_stop_boundary();
+        run(
+            &mut state,
+            Command::Stop {
+                job_id: 2,
+                reason: "stopped".into(),
+            },
+        );
+        let saved = serde_json::to_value(&state).unwrap();
+        let mut missing = saved.clone();
+        let claim_event = missing["events"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|event| event["id"] == serde_json::json!(256))
+            .unwrap();
+        claim_event["kind"]["leases"] = serde_json::json!([]);
+        missing["jobs"][2]["state"] = "queued".into();
+        missing["jobs"][2]["attempt"] = 0.into();
+        assert!(serde_json::from_value::<Execution>(missing).is_err());
+
+        let mut extra = saved;
+        let claim_event = extra["events"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|event| event["id"] == serde_json::json!(256))
+            .unwrap();
+        claim_event["kind"]["leases"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id":4,"attempt":1}));
+        extra["jobs"][3]["state"] = "running".into();
+        extra["jobs"][3]["attempt"] = 1.into();
+        // Final running count is two after stopping 2, but the forged
+        // earlier claim would have had three active jobs at target cap two.
+        assert!(serde_json::from_value::<Execution>(extra).is_err());
+    }
+
+    #[test]
+    fn forward_tail_rejects_correlated_capacity_overflow_hidden_by_two_later_stops() {
+        let mut state = Execution::new(
+            scope(),
+            (1..=5).map(|id| Job::new(id, Step::Work, vec![])).collect(),
+            3,
+        )
+        .unwrap();
+        run(&mut state, Command::Start);
+        for _ in 2..=253 {
+            assert!(claim(&mut state, 0).is_empty());
+        }
+        let first = claim(&mut state, 3);
+        run(&mut state, ok(first[0].clone()));
+        let next = claim(&mut state, 3);
+        assert_eq!(next.iter().map(|l| l.lease.id).collect::<Vec<_>>(), vec![4]);
+        for id in [2, 3] {
+            run(
+                &mut state,
+                Command::Stop {
+                    job_id: id,
+                    reason: "synthetic".into(),
+                },
+            );
+        }
+        let mut forged = serde_json::to_value(&state).unwrap();
+        let claim_event = forged["events"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|event| event["id"] == serde_json::json!(256))
+            .unwrap();
+        claim_event["kind"]["leases"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"id":5,"attempt":1}));
+        forged["jobs"][4]["state"] = "running".into();
+        forged["jobs"][4]["attempt"] = 1.into();
+        // The earlier actual claim proves both incumbents were running;
+        // reverse-only uncertain-occupancy masks don't correlate them.
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+    }
+
+    #[test]
+    fn truncated_adjacent_claims_cannot_invent_a_released_slot() {
+        let mut state = Execution::new(
+            scope(),
+            (1..=4).map(|id| Job::new(id, Step::Work, vec![])).collect(),
+            2,
+        )
+        .unwrap();
+        run(&mut state, Command::Start);
+        assert_eq!(
+            claim(&mut state, 2)
+                .iter()
+                .map(|l| l.lease.id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        for (stopped, next) in [(1, 3), (2, 4)] {
+            run(
+                &mut state,
+                Command::Stop {
+                    job_id: stopped,
+                    reason: "synthetic".into(),
+                },
+            );
+            assert_eq!(
+                claim(&mut state, 1)
+                    .iter()
+                    .map(|l| l.lease.id)
+                    .collect::<Vec<_>>(),
+                vec![next]
+            );
+        }
+        run(
+            &mut state,
+            Command::Stop {
+                job_id: 3,
+                reason: "synthetic".into(),
+            },
+        );
+        for id in 1..=3 {
+            run(&mut state, Command::Retry { job_id: id });
+        }
+        assert_eq!(state.last_command_id(), 10);
+        for _ in 11..=262 {
+            assert!(claim(&mut state, 0).is_empty());
+        }
+        let next = claim(&mut state, 1);
+        assert_eq!(next[0].lease, Lease { id: 1, attempt: 2 });
+        for id in 2..=4 {
+            run(
+                &mut state,
+                Command::Stop {
+                    job_id: id,
+                    reason: "synthetic".into(),
+                },
+            );
+        }
+        assert_eq!(state.last_command_id(), 266);
+        let saved = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Execution>(saved.clone()).unwrap(),
+            state
+        );
+        // Only alter the host's offered slot count. Event262 is still empty
+        // despite an eligible job1. It now needs two existing occupied
+        // slots. The immediate claim263 needs a slot free.
+        let mut forged = saved;
+        let record = forged["commands"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|record| record["id"] == serde_json::json!(262))
+            .unwrap();
+        record["command"]["availableSlots"] = 1.into();
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+    }
+
+    #[test]
+    fn retained_tail_accepts_mixed_real_waves_with_ambiguous_stop_predecessors() {
+        for cap in [1, 2, 4, 8] {
+            let mut state = Execution::new(
+                scope(),
+                (1..=12)
+                    .map(|id| {
+                        Job::new(
+                            id,
+                            if id % 5 == 0 { Step::Chat } else { Step::Work },
+                            vec![],
+                        )
+                    })
+                    .collect(),
+                cap,
+            )
+            .unwrap();
+            run(&mut state, Command::Start);
+            let mut seed = 17u32;
+            for _ in 0..400 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let jobs = state.jobs();
+                let running: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| j.state == Phase::Running)
+                    .map(|j| Lease {
+                        id: j.id,
+                        attempt: j.attempt,
+                    })
+                    .collect();
+                let queued: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| j.state == Phase::Queued)
+                    .map(|j| j.id)
+                    .collect();
+                let stopped: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| matches!(j.state, Phase::Stopped | Phase::Failed))
+                    .map(|j| j.id)
+                    .collect();
+                let chosen = match seed % 7 {
+                    0 if !running.is_empty() => Command::Stop {
+                        job_id: running[0].id,
+                        reason: "synthetic stop".into(),
+                    },
+                    1 if !queued.is_empty() => Command::Stop {
+                        job_id: queued[0],
+                        reason: "synthetic stop queued".into(),
+                    },
+                    2 if !stopped.is_empty() => Command::Retry { job_id: stopped[0] },
+                    3 if !running.is_empty() => Command::Complete {
+                        lease: ScopedLease {
+                            scope: scope(),
+                            lease: running[0],
+                        },
+                        completion: Completion::Failure {
+                            error: "synthetic".into(),
+                        },
+                    },
+                    4 => Command::Recover,
+                    5 if !state.paused() => Command::Pause,
+                    _ if state.paused() => Command::Resume,
+                    _ => Command::ClaimReady {
+                        available_slots: (seed as usize % scheduler::MAX_PARALLELISM) + 1,
+                    },
+                };
+                run(&mut state, chosen);
+                let restored =
+                    serde_json::from_value::<Execution>(serde_json::to_value(&state).unwrap())
+                        .unwrap();
+                assert_eq!(restored, state);
+            }
+        }
+    }
+
+    #[test]
+    fn retained_real_retry_and_recovery_cycles_roundtrip() {
+        let mut state = Execution::new(scope(), vec![Job::new(1, Step::Work, vec![])], 1).unwrap();
+        run(&mut state, Command::Start);
+        for n in 0..(MAX_EVENTS / 3 + 6) {
+            let lease = claim(&mut state, 1).remove(0);
+            if n % 3 == 0 {
+                run(&mut state, Command::Recover);
+                assert!(state.paused());
+                run(&mut state, Command::Retry { job_id: 1 });
+                run(&mut state, Command::Resume);
+            } else if n % 3 == 1 {
+                run(
+                    &mut state,
+                    Command::Complete {
+                        lease,
+                        completion: Completion::Failure {
+                            error: "synthetic".into(),
+                        },
+                    },
+                );
+                run(&mut state, Command::Retry { job_id: 1 });
+            } else {
+                run(
+                    &mut state,
+                    Command::Stop {
+                        job_id: 1,
+                        reason: "synthetic".into(),
+                    },
+                );
+                run(&mut state, Command::Retry { job_id: 1 });
+            }
+            let restored =
+                serde_json::from_value::<Execution>(serde_json::to_value(&state).unwrap()).unwrap();
+            assert_eq!(restored, state);
+        }
+        assert!(state.last_command_id() > MAX_EVENTS as u64);
+        let lease = claim(&mut state, 1).remove(0);
+        run(
+            &mut state,
+            Command::Complete {
+                lease,
+                completion: Completion::Success {
+                    output: "  final result  ".into(),
+                },
+            },
+        );
+        assert_eq!(state.jobs()[0].output, "final result");
+    }
+
+    #[test]
+    fn retained_suffix_rejects_claim_attempt_inflation_and_forged_recovery() {
+        let mut state = Execution::new(scope(), vec![Job::new(1, Step::Work, vec![])], 1).unwrap();
+        for id in 1..=MAX_EVENTS as u64 + 1 {
+            state.apply(req(id, Command::Recover)).unwrap();
+        }
+        let id = state.next_command_id().unwrap();
+        state.apply(req(id, Command::Start)).unwrap();
+        state
+            .apply(req(id + 1, Command::ClaimReady { available_slots: 1 }))
+            .unwrap();
+        state.apply(req(id + 2, Command::Recover)).unwrap();
+        assert!(serde_json::from_value::<Execution>(serde_json::to_value(&state).unwrap()).is_ok());
+        let mut forged = serde_json::to_value(&state).unwrap();
+        forged["jobs"][0]["attempt"] = 2.into();
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+        let mut forged = serde_json::to_value(&state).unwrap();
+        forged["jobs"][0]["error"] = "fabricated".into();
+        assert!(serde_json::from_value::<Execution>(forged).is_err());
+    }
+
+    #[test]
     fn tampered_snapshot_is_rejected_at_deserialization() {
         let mut s = runner(1);
         run(&mut s, Command::Start);
@@ -1253,7 +2435,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_wave_does_not_partially_lease_if_later_start_fails() {
+    fn corrupt_attempt_overflow_is_rejected_before_any_wave_leases() {
         let mut s = runner(2);
         run(&mut s, Command::Start);
         // This can't arise in ordinary tests without billions of retries;
@@ -1262,7 +2444,7 @@ mod tests {
         reject(
             &mut s,
             req(2, Command::ClaimReady { available_slots: 2 }),
-            ExecutionError::Scheduler(ScheduleError::AttemptOverflow(2)),
+            ExecutionError::InvalidSnapshot,
         );
         assert_eq!(s.running_count(), 0);
         assert_eq!(s.jobs()[0].attempt, 0);

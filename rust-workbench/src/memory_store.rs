@@ -24,7 +24,7 @@ use crate::{
         MemoryLibrary, MemorySelection, OriginInput, OriginKey, Proposal, Scope, SelectionBudget,
     },
     policy::Sensitivity,
-    store::{Store, StoreError},
+    store::{Revision, Store, StoreError},
 };
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
@@ -44,7 +44,15 @@ const MAX_RECORD_BYTES: usize = 64 * 1024;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryScope {
     pub project_id: String,
+    // Explicit null means project-wide. Omission is malformed, never widening.
+    #[serde(deserialize_with = "required_nullable_goal")]
     pub goal_id: Option<String>,
+}
+
+fn required_nullable_goal<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
 }
 
 impl From<&MemoryScope> for Scope {
@@ -125,7 +133,7 @@ impl From<CardKind> for EntryKind {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -167,6 +175,22 @@ pub enum Action {
     RevokeOrigin {
         key: OriginRef,
     },
+}
+
+impl fmt::Debug for Action {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Self::RegisterOrigin { .. } => "RegisterOrigin",
+            Self::Propose { .. } => "Propose",
+            Self::Review { .. } => "Review",
+            Self::Enable { .. } => "Enable",
+            Self::Disable { .. } => "Disable",
+            Self::RevokeVersion { .. } => "RevokeVersion",
+            Self::RevokeCard { .. } => "RevokeCard",
+            Self::RevokeOrigin { .. } => "RevokeOrigin",
+        };
+        f.debug_struct(kind).finish_non_exhaustive()
+    }
 }
 
 impl Action {
@@ -247,13 +271,22 @@ impl Action {
 }
 
 /// Immutable versioned action. Host verifies the actor before accepting it.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionRequest {
     pub project_id: String,
     pub expected_revision: u64,
     pub actor_id: String,
     pub action: Action,
+}
+
+impl fmt::Debug for ActionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActionRequest")
+            .field("expected_revision", &self.expected_revision)
+            .field("action", &self.action)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -392,6 +425,7 @@ impl Journal {
 /// No MemoryLibrary reference is exported (which would bypass freshness checks).
 pub struct MemoryStore {
     store: Store,
+    storage_revision: Revision,
     journal: Journal,
     library: MemoryLibrary,
     fenced: bool,
@@ -403,12 +437,14 @@ impl MemoryStore {
     pub fn create(mut store: Store, project_id: &str) -> Result<Self> {
         let journal = Journal::empty(project_id);
         let library = journal.replay()?;
-        if store.load::<Journal>()?.is_some() {
+        let loaded = store.load_versioned::<Journal>()?;
+        if loaded.value.is_some() {
             return Err(JournalError::AlreadyExists);
         }
-        store.save(&journal)?;
+        let storage_revision = store.save_at(loaded.revision, &journal)?;
         Ok(Self {
             store,
+            storage_revision,
             journal,
             library,
             fenced: false,
@@ -419,13 +455,16 @@ impl MemoryStore {
     pub fn open(store: Store, expected_project: &str) -> Result<Self> {
         // Validate expected project ID even if no journal exists.
         MemoryLibrary::new(expected_project)?;
-        let journal = store.load::<Journal>()?.ok_or(JournalError::NotFound)?;
+        let loaded = store.load_versioned::<Journal>()?;
+        let storage_revision = loaded.revision;
+        let journal = loaded.value.ok_or(JournalError::NotFound)?;
         if journal.project_id != expected_project {
             return Err(JournalError::WrongProject);
         }
         let library = journal.replay()?;
         Ok(Self {
             store,
+            storage_revision,
             journal,
             library,
             fenced: false,
@@ -484,24 +523,30 @@ impl MemoryStore {
             audit_first: self.library.audit().len() as u64 + 1,
             audit_last: library.audit().len() as u64,
         };
-        if let Err(error) = self.store.save(&candidate) {
-            // In particular do not permit a stale cache to select memory after
-            // a competing writer revokes a record or origin.
-            self.fenced = true;
-            return Err(error.into());
-        }
+        self.storage_revision = match self.store.save_at(self.storage_revision, &candidate) {
+            Ok(revision) => revision,
+            Err(error) => {
+                self.fenced = true;
+                return Err(error.into());
+            }
+        };
         self.journal = candidate;
         self.library = library;
         Ok(receipt)
     }
 
-    /// Refresh only the Store's comparison revision if the entire current
-    /// journal still matches. Changed/missing/unreadable state invalidates this
-    /// instance rather than silently reviving stale selections.
+    /// Verify the physical revision paired with this logical journal. A read
+    /// never advances our write token. Also keep the content check so a
+    /// malformed or replaced journal cannot silently revive stale selections.
     fn ensure_fresh(&mut self) -> Result<()> {
         self.check_unfenced()?;
-        match self.store.load::<Journal>() {
-            Ok(Some(current)) if current == self.journal => Ok(()),
+        match self.store.load_versioned::<Journal>() {
+            Ok(current)
+                if current.revision == self.storage_revision
+                    && current.value.as_ref() == Some(&self.journal) =>
+            {
+                Ok(())
+            }
             Ok(_) => {
                 self.fenced = true;
                 Err(StoreError::StaleSnapshot.into())
@@ -1385,5 +1430,105 @@ mod tests {
             Err(JournalError::Memory(MemoryError::InvalidInput))
         ));
         assert_eq!(store.revision(), 1);
+    }
+    #[test]
+    fn scope_field_must_be_present_on_requests_and_in_existing_journals() {
+        for action in [
+            register("source", Some("g1"), Classification::Public, &[]),
+            propose(
+                "card",
+                1,
+                Some("g1"),
+                &["source"],
+                CardKind::Memory,
+                "synthetic",
+            ),
+        ] {
+            let mut wire = serde_json::to_value(req(0, action.clone())).unwrap();
+            assert_eq!(wire["action"]["scope"]["goalId"], "g1");
+            let scope = &mut wire["action"]["scope"];
+            scope.as_object_mut().unwrap().remove("goalId");
+            assert!(serde_json::from_value::<ActionRequest>(wire.clone()).is_err());
+            wire["action"]["scope"]["goalId"] = serde_json::Value::Null;
+            let explicit: ActionRequest = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(explicit).unwrap(), wire);
+            wire["action"]["scope"]["goalId"] = serde_json::json!(42);
+            assert!(serde_json::from_value::<ActionRequest>(wire).is_err());
+
+            let mut j = Journal::empty(PROJECT);
+            if matches!(&action, Action::Propose { .. }) {
+                j.records.push(record(
+                    1,
+                    register("source", Some("g1"), Classification::Public, &[]),
+                ));
+            }
+            j.records.push(record(j.records.len() as u64 + 1, action));
+            let mut saved = serde_json::to_value(j).unwrap();
+            let final_record = saved["records"].as_array_mut().unwrap().last_mut().unwrap();
+            final_record["action"]["scope"]
+                .as_object_mut()
+                .unwrap()
+                .remove("goalId");
+            let mut db = Store::memory().unwrap();
+            db.save(&saved).unwrap();
+            assert!(matches!(
+                MemoryStore::open(db, PROJECT),
+                Err(JournalError::Store(StoreError::Json(_)))
+            ));
+        }
+    }
+    #[test]
+    fn request_debug_is_metadata_only_while_roundtrip_preserves_content() {
+        let a = Action::Propose {
+            key: key("private-card-id", 1),
+            scope: scope(Some("private-goal-id")),
+            card_kind: CardKind::SkillCard,
+            title: "private-title-marker".into(),
+            text: "private-body-marker".into(),
+            sensitivity: Classification::Restricted,
+            provenance: vec![origin("private-source-marker")],
+        };
+        let request = ActionRequest {
+            project_id: "private-project-marker".into(),
+            actor_id: "private-actor-marker".into(),
+            expected_revision: 7,
+            action: a,
+        };
+        let printed = format!("{request:?} {:?}", request.action);
+        assert!(printed.contains("Propose") && printed.contains('7'));
+        assert!(!printed.contains("private-"));
+        let wire = serde_json::to_vec(&request).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ActionRequest>(&wire).unwrap(),
+            request
+        );
+    }
+    #[test]
+    fn identical_journal_rewrite_is_stale_for_selection_and_cas() {
+        let db = TempDb::new();
+        let mut reader = enabled_db(&db);
+        let mut writer = MemoryStore::open(db.open(), PROJECT).unwrap();
+        let grant = access(None, &["source"]);
+        let prior = select(&mut reader, &key("card", 1), &grant).unwrap();
+        let mut competing = db.open();
+        let loaded = competing.load_versioned::<Journal>().unwrap();
+        let same = loaded.value.unwrap();
+        competing.save_at(loaded.revision, &same).unwrap();
+        assert!(matches!(
+            reader.validate_live(&prior, &grant),
+            Err(JournalError::Store(StoreError::StaleSnapshot))
+        ));
+        assert!(reader.is_fenced());
+        assert!(matches!(
+            writer.apply(req(
+                writer.revision(),
+                Action::Disable {
+                    key: key("card", 1)
+                }
+            )),
+            Err(JournalError::Store(StoreError::StaleSnapshot))
+        ));
+        assert!(writer.is_fenced());
+        assert_eq!(disk(&db), same);
     }
 }

@@ -291,7 +291,40 @@ impl MemoryLibrary {
         if !id_ok(actor) {
             return Err(MemoryError::InvalidInput);
         }
-        if self.audit.len() > MAX_AUDIT - count {
+        if count > MAX_AUDIT.saturating_sub(self.audit.len()) {
+            return Err(MemoryError::Limit);
+        }
+        Ok(())
+    }
+    /// Admit growth only if all presently protected decisions would still fit.
+    /// Between two growth actions, every live origin can be revoked once; every
+    /// live version can be revoked and (if pending or enabled) rejected/disabled
+    /// once. Each remaining card may require one final retirement marker.
+    /// Card-wide per-version revokes consume the same slots as individual ones.
+    fn growth_audit_room(&self, actor: &str, events: usize, additional: usize) -> Result<()> {
+        self.audit_room(actor, events)?;
+        let after = MAX_AUDIT - self.audit.len() - events;
+        // Keep the charge O(1) away from the watermark. Near it, do not reserve
+        // again for already retired records, including old persisted histories.
+        if self.origins.len() + 2 * self.entries.len() + self.latest.len() + additional <= after {
+            return Ok(());
+        }
+        let origins = self
+            .origins
+            .values()
+            .filter(|origin| !origin.revoked)
+            .count();
+        let versions: usize = self
+            .entries
+            .values()
+            .map(|record| match record.status {
+                EntryStatus::Revoked => 0,
+                EntryStatus::Pending | EntryStatus::Enabled => 2,
+                _ => 1,
+            })
+            .sum();
+        let cards = self.latest.len() - self.retired.len();
+        if origins + versions + cards + additional > after {
             return Err(MemoryError::Limit);
         }
         Ok(())
@@ -359,7 +392,7 @@ impl MemoryLibrary {
         Ok((expanded, sensitivity))
     }
     pub fn register_origin(&mut self, actor: &str, input: OriginInput) -> Result<()> {
-        self.audit_room(actor, 1)?;
+        self.growth_audit_room(actor, 1, 1)?;
         self.check_scope(&input.scope)?;
         if !input.key.valid() || input.sensitivity == Sensitivity::Secret {
             return Err(MemoryError::SourceDenied);
@@ -406,7 +439,8 @@ impl MemoryLibrary {
     /// explicit review and enable step. Previous version lineage/sensitivity
     /// inherit conservatively; textual edits cannot launder an earlier source.
     pub fn propose(&mut self, actor: &str, proposal: Proposal) -> Result<()> {
-        self.audit_room(actor, 1)?;
+        let extra = 2 + usize::from(!self.latest.contains_key(&proposal.key.id));
+        self.growth_audit_room(actor, 1, extra)?;
         self.check_scope(&proposal.scope)?;
         if !proposal.key.valid()
             || !text_ok(&proposal.title, 120, 480)
@@ -486,7 +520,11 @@ impl MemoryLibrary {
     }
     /// Trusted UI must bind review to the precise version and evidence displayed.
     pub fn review(&mut self, actor: &str, key: &EntryKey, approved: bool) -> Result<()> {
-        self.audit_room(actor, 1)?;
+        if approved {
+            self.growth_audit_room(actor, 1, 0)?;
+        } else {
+            self.audit_room(actor, 1)?;
+        }
         let record = self.entries.get(key).ok_or(MemoryError::MissingEntry)?;
         if record.status != EntryStatus::Pending {
             return Err(MemoryError::InvalidTransition);
@@ -515,7 +553,11 @@ impl MemoryLibrary {
     /// non-revoked version. Atomically disable the previous active version.
     pub fn enable(&mut self, actor: &str, key: &EntryKey) -> Result<()> {
         let prior = self.enabled.get(&key.id).cloned();
-        self.audit_room(actor, if prior.is_some() { 2 } else { 1 })?;
+        self.growth_audit_room(
+            actor,
+            if prior.is_some() { 2 } else { 1 },
+            usize::from(prior.is_none()),
+        )?;
         let record = self.entries.get(key).ok_or(MemoryError::MissingEntry)?;
         if !matches!(record.status, EntryStatus::Approved | EntryStatus::Disabled) {
             return Err(MemoryError::InvalidTransition);
@@ -970,5 +1012,66 @@ mod tests {
             Err(MemoryError::InvalidTransition)
         );
         assert_eq!(lib.audit().last().unwrap().action, AuditAction::Rejected);
+    }
+    #[test]
+    fn growth_watermark_never_prevents_revoke_reject_disable_or_retire() {
+        let mut lib = MemoryLibrary::new("p1").unwrap();
+        register(&mut lib, "source", None, Sensitivity::ProjectPrivate, &[]);
+        for (id, v) in [("target", 1), ("target", 2), ("churn", 1)] {
+            enable(&mut lib, proposal(id, v, None, &["source"], "synthetic"));
+        }
+        lib.propose(
+            "owner",
+            proposal("pending", 1, None, &["source"], "synthetic"),
+        )
+        .unwrap();
+        let churn = key("churn", 1);
+        for _ in 0..MAX_AUDIT {
+            lib.disable("owner", &churn).unwrap();
+            match lib.enable("owner", &churn) {
+                Ok(()) => continue,
+                Err(MemoryError::Limit) => break,
+                Err(other) => panic!("unexpected transition: {other}"),
+            }
+        }
+        assert!(lib.audit().len() > MAX_AUDIT - 24);
+        let target = key("target", 2);
+        let grant = access(None, &["source"]);
+        let selection = lib
+            .select(
+                std::slice::from_ref(&target),
+                &grant,
+                SelectionBudget::default(),
+            )
+            .unwrap();
+        lib.revoke_origin("owner", &origin("source")).unwrap();
+        assert_eq!(
+            lib.validate_live(&selection, &grant),
+            Err(MemoryError::StaleSelection)
+        );
+        assert!(matches!(
+            lib.select(
+                std::slice::from_ref(&target),
+                &grant,
+                SelectionBudget::default()
+            ),
+            Err(MemoryError::SourceDenied)
+        ));
+        lib.review("owner", &key("pending", 1), false).unwrap();
+        lib.disable("owner", &target).unwrap();
+        let count = lib.audit().len();
+        // Both versions each get their own immutable revocation record.
+        lib.revoke_card("owner", "target").unwrap();
+        assert_eq!(lib.audit().len(), count + 2);
+        lib.revoke("owner", &churn).unwrap();
+        lib.revoke_card("owner", "churn").unwrap(); // record terminal card after exact revoke
+        lib.revoke_card("owner", "pending").unwrap();
+        assert!(lib.audit().len() <= MAX_AUDIT);
+        assert!(
+            lib.audit()
+                .iter()
+                .enumerate()
+                .all(|(i, ev)| ev.sequence == i as u64 + 1)
+        );
     }
 }

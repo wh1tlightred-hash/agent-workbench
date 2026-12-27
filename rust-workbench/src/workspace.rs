@@ -1,6 +1,11 @@
 //! Local demo state. The legacy project database is never opened by this workspace.
+use crate::execution::{
+    self, Command, Completion, EventKind, Execution, ExecutionError, RunStatus, ScopedLease,
+    Transition,
+};
 use crate::scheduler::{self, Job, Phase, Step};
-use crate::store::{Store, StoreError};
+use crate::service::RequestLedger;
+use crate::store::{MAX_SNAPSHOT_BYTES, Revision, Store, StoreError};
 use crate::{milestones, policy::Provider, team};
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +20,7 @@ pub struct Member {
     pub provider: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Goal {
     pub id: u32,
     pub title: String,
@@ -27,16 +32,18 @@ pub struct Goal {
     pub dispatch_mode: Option<String>,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub execution: Option<Execution>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub seq: u64,
     pub kind: String,
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub id: u32,
     pub goal_id: u32,
@@ -44,11 +51,13 @@ pub struct Approval {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     pub goals: Vec<Goal>,
     pub team: Vec<Member>,
     pub events: Vec<Event>,
+    #[serde(default)]
+    pub events_discarded: u64,
     pub approvals: Vec<Approval>,
     #[serde(default)]
     pub team_config: Option<team::Team>,
@@ -56,8 +65,12 @@ pub struct Workspace {
     pub team_version: u32,
     #[serde(default)]
     pub schedule: milestones::Schedule,
+    #[serde(default, skip_serializing_if = "RequestLedger::is_empty")]
+    pub(crate) request_ledger: RequestLedger,
     next_id: u32,
     next_seq: u64,
+    #[serde(skip)]
+    store_revision: Revision,
 }
 impl Default for Workspace {
     fn default() -> Self {
@@ -66,12 +79,46 @@ impl Default for Workspace {
             goals: vec![],
             team: team_projection(&config),
             events: vec![],
+            events_discarded: 0,
             approvals: vec![],
             team_config: Some(config),
             team_version: 0,
             schedule: milestones::Schedule::default(),
+            request_ledger: RequestLedger::default(),
             next_id: 1,
             next_seq: 1,
+            store_revision: Revision::default(),
+        }
+    }
+}
+
+/// Explicit UI projection excludes commit metadata.
+#[derive(Serialize)]
+pub(crate) struct PublicWorkspace<'a> {
+    goals: &'a [Goal],
+    team: &'a [Member],
+    events: &'a [Event],
+    events_discarded: u64,
+    approvals: &'a [Approval],
+    team_config: &'a Option<team::Team>,
+    team_version: u32,
+    schedule: &'a milestones::Schedule,
+    next_id: u32,
+    next_seq: u64,
+}
+impl Workspace {
+    pub(crate) fn public_view(&self) -> PublicWorkspace<'_> {
+        PublicWorkspace {
+            goals: &self.goals,
+            team: &self.team,
+            events: &self.events,
+            events_discarded: self.events_discarded,
+            approvals: &self.approvals,
+            team_config: &self.team_config,
+            team_version: self.team_version,
+            schedule: &self.schedule,
+            next_id: self.next_id,
+            next_seq: self.next_seq,
         }
     }
 }
@@ -190,18 +237,116 @@ fn job(id: u32, step: Step, title: &str, depends: Vec<u32>) -> Job {
     j
 }
 
+const PREVIEW_PROJECT: &str = "local-preview";
+const STOP_REASON: &str = "用户已停止本项。";
+fn execution_scope(goal_id: u32) -> execution::Scope {
+    execution::Scope {
+        project_id: PREVIEW_PROJECT.into(),
+        goal_id: goal_id.to_string(),
+    }
+}
+fn execution_status(e: &Execution) -> &'static str {
+    match e.status() {
+        RunStatus::NotStarted => "queued",
+        RunStatus::Active => "running",
+        RunStatus::Paused => "paused",
+        RunStatus::Blocked => "blocked",
+        RunStatus::Finished => "done",
+    }
+}
+fn goal_capacity(goal: &Goal) -> usize {
+    goal.team_snapshot.as_ref().map_or(2, |t| t.parallelism)
+}
+fn expand_demo_plan(t: &team::Team) -> Result<Vec<Job>, String> {
+    let mut expanded = t.expand_plan(&demo_plan(t), 2).map_err(|e| e.to_string())?;
+    for job in &mut expanded {
+        if job.depends.is_empty() {
+            job.depends.push(1);
+        }
+    }
+    Ok(expanded)
+}
+fn synthetic_output(goal: &Goal, job_id: u32) -> Result<String, String> {
+    let j = goal
+        .jobs
+        .iter()
+        .find(|j| j.id == job_id)
+        .ok_or("任务不存在")?;
+    if goal.dispatch_mode.is_none() {
+        return Ok(match j.id {
+            1 => "演示：明确验收条件，拆为方案和风险分析。",
+            2 => "演示：定义范围、实施步骤、验收清单。",
+            3 => "演示：检查依赖、授权和数据缺口。",
+            4 => "演示：方案与风险报告已交叉核对，仍需人工验收。",
+            _ => "演示：合并前序结果，等待用户验收。没有真实模型参与。",
+        }
+        .to_owned());
+    }
+    match j.step {
+        Step::Plan => serde_json::to_string(&demo_plan(
+            goal.team_snapshot.as_ref().ok_or("目标缺少团队快照")?,
+        ))
+        .map_err(|e| e.to_string()),
+        Step::Work => Ok(format!(
+            "离线演示（{}）：梳理任务范围与验收步骤，标记仍需核实的风险。",
+            j.owner
+        )),
+        Step::Review => Ok(format!(
+            "离线演示（{}）：核对任务成果；等待人工验证。",
+            j.owner
+        )),
+        Step::Summary => Ok(format!(
+            "离线演示（{}）：汇总前置任务和复核结果；没有真实模型参与。",
+            j.owner
+        )),
+        _ => Err("离线团队任务步骤不受支持".into()),
+    }
+}
+fn execution_error(error: ExecutionError) -> String {
+    use scheduler::ScheduleError;
+    match &error {
+        ExecutionError::OutOfOrder { .. }
+        | ExecutionError::ExpiredCommand(_)
+        | ExecutionError::ConflictingCommand(_)
+        | ExecutionError::CommandIdExhausted
+        | ExecutionError::InvalidTransition(_)
+        | ExecutionError::Scheduler(
+            ScheduleError::StaleLease(_)
+            | ScheduleError::InvalidTransition { .. }
+            | ScheduleError::UnsatisfiedDependency { .. }
+            | ScheduleError::AttemptOverflow(_),
+        ) => format!("Execution: Conflict，{error}"),
+        _ => error.to_string(),
+    }
+}
 impl Workspace {
     fn event(&mut self, kind: &str, message: String) -> Result<(), String> {
-        if self.events.len() >= MAX_EVENTS {
-            return Err("Demo event limit reached; create a new workspace.".into());
+        self.append_events(vec![(kind, message)])
+    }
+    fn append_events(&mut self, batch: Vec<(&str, String)>) -> Result<(), String> {
+        let n = batch.len();
+        if n > MAX_EVENTS || self.events.len() > MAX_EVENTS {
+            return Err("Workspace event batch is invalid.".into());
         }
-        let seq = self.next_seq;
-        self.next_seq = seq.checked_add(1).ok_or("event sequence exhausted")?;
-        self.events.push(Event {
-            seq,
-            kind: kind.into(),
-            message,
-        });
+        let end = self
+            .next_seq
+            .checked_add(n as u64)
+            .ok_or("event sequence exhausted")?;
+        let overflow = (self.events.len() + n).saturating_sub(MAX_EVENTS);
+        let discarded = self
+            .events_discarded
+            .checked_add(overflow as u64)
+            .ok_or("event counter exhausted")?;
+        self.events.drain(..overflow);
+        self.events_discarded = discarded;
+        for (i, (kind, message)) in batch.into_iter().enumerate() {
+            self.events.push(Event {
+                seq: self.next_seq + i as u64,
+                kind: kind.into(),
+                message,
+            });
+        }
+        self.next_seq = end;
         Ok(())
     }
     fn effective_team(&self) -> Result<team::Team, String> {
@@ -270,6 +415,7 @@ impl Workspace {
             team_snapshot,
             dispatch_mode,
             group,
+            execution: None,
         });
         Ok(id)
     }
@@ -338,6 +484,160 @@ impl Workspace {
         self.schedule = next;
         Ok(())
     }
+    fn running_jobs(&self) -> usize {
+        self.goals
+            .iter()
+            .map(|g| g.jobs.iter().filter(|j| j.state == Phase::Running).count())
+            .sum()
+    }
+    fn free_project_slots(&self) -> Result<usize, String> {
+        Ok(self
+            .effective_team()?
+            .parallelism
+            .saturating_sub(self.running_jobs()))
+    }
+    /// All external commands use the transport-neutral transaction boundary.
+    pub fn execution_command(
+        &mut self,
+        goal_id: u32,
+        command_id: u64,
+        action: &str,
+        job_id: Option<u32>,
+        attempt: Option<u32>,
+    ) -> Result<(), String> {
+        let idx = self
+            .goals
+            .iter()
+            .position(|g| g.id == goal_id)
+            .ok_or("目标不存在")?;
+        let original = &self.goals[idx];
+        let created;
+        let e = if let Some(e) = original.execution.as_ref() {
+            e
+        } else {
+            if action != "start" || original.status != "queued" {
+                return Err("Execution: Conflict，目标尚未启动或已结束".into());
+            }
+            let mut jobs = original.jobs.clone();
+            if original.dispatch_mode.as_deref() == Some("leader") {
+                jobs.extend(expand_demo_plan(
+                    original.team_snapshot.as_ref().ok_or("目标缺少团队快照")?,
+                )?);
+            }
+            created = Execution::new(execution_scope(goal_id), jobs, goal_capacity(original))
+                .map_err(execution_error)?;
+            &created
+        };
+        let command = match (action, job_id, attempt) {
+            ("start", None, None) => Command::Start,
+            ("claim", None, None) => {
+                let slots = match e.recorded_command(command_id) {
+                    Some(Command::ClaimReady { available_slots }) => *available_slots,
+                    _ => self.free_project_slots()?,
+                };
+                Command::ClaimReady {
+                    available_slots: slots,
+                }
+            }
+            ("finish", Some(id), Some(n)) => Command::Complete {
+                lease: ScopedLease {
+                    scope: execution_scope(goal_id),
+                    lease: scheduler::Lease { id, attempt: n },
+                },
+                completion: Completion::Success {
+                    output: synthetic_output(original, id)?,
+                },
+            },
+            ("pause", None, None) => Command::Pause,
+            ("resume", None, None) => Command::Resume,
+            ("stop", Some(id), None) => Command::Stop {
+                job_id: id,
+                reason: STOP_REASON.into(),
+            },
+            ("retry", Some(id), None) => Command::Retry { job_id: id },
+            _ => return Err("Invalid execution request".into()),
+        };
+        let request = execution::Request {
+            scope: execution_scope(goal_id),
+            id: command_id,
+            command,
+        };
+        match e.stage(request).map_err(execution_error)? {
+            Transition::Replay { .. } => Ok(()),
+            Transition::Applied { next, receipt } => {
+                self.publish_execution(idx, *next, receipt.event.kind)
+            }
+        }
+    }
+    fn publish_execution(
+        &mut self,
+        idx: usize,
+        next: Execution,
+        kind: EventKind,
+    ) -> Result<(), String> {
+        let goal_id = self.goals[idx].id;
+        let was_done = self.goals[idx].status == "done";
+        let done = next.status() == RunStatus::Finished;
+        let mut batch = Vec::new();
+        match kind {
+            EventKind::Started => {
+                batch.push(("goal.started", format!("目标 #{goal_id} 开始分步执行")))
+            }
+            EventKind::Claimed { leases } => {
+                for lease in leases {
+                    batch.push((
+                        "job.started",
+                        format!("目标 #{goal_id} / 任务 #{} 已分派", lease.id),
+                    ));
+                }
+            }
+            EventKind::Completed { lease, .. } => batch.push((
+                "job.completed",
+                format!("目标 #{goal_id} / 任务 #{} 完成", lease.id),
+            )),
+            EventKind::Paused => batch.push(("goal.paused", format!("目标 #{goal_id} 已暂停领取"))),
+            EventKind::Resumed => {
+                batch.push(("goal.resumed", format!("目标 #{goal_id} 已恢复领取")))
+            }
+            EventKind::Stopped { job_id } => batch.push((
+                "job.stopped",
+                format!("目标 #{goal_id} / 任务 #{job_id} 已停止"),
+            )),
+            EventKind::Retried { job_id } => batch.push((
+                "job.retried",
+                format!("目标 #{goal_id} / 任务 #{job_id} 已重新入队"),
+            )),
+            EventKind::Recovered { stopped, .. } => batch.push((
+                "goal.recovered",
+                format!(
+                    "目标 #{goal_id} 已恢复并暂停，停止 {} 项中断任务",
+                    stopped.len()
+                ),
+            )),
+        }
+        if done && !was_done {
+            if self.approvals.iter().any(|a| a.goal_id == goal_id) {
+                return Err("重复验收".into());
+            }
+            batch.push((
+                "approval.requested",
+                format!("目标 #{goal_id} 等待人工验收"),
+            ));
+        }
+        self.append_events(batch)?;
+        self.goals[idx].status = execution_status(&next).into();
+        self.goals[idx].jobs = next.jobs().to_vec();
+        self.goals[idx].execution = Some(next);
+        if done && !was_done {
+            self.approvals.push(Approval {
+                id: goal_id,
+                goal_id,
+                title: format!("验收目标 #{goal_id} 的演示成果"),
+                status: "pending".into(),
+            });
+        }
+        Ok(())
+    }
     /// Fixed synthetic output, no provider invocation or external effect.
     pub fn run_demo(&mut self, goal_id: u32) -> Result<(), String> {
         let idx = self
@@ -345,7 +645,7 @@ impl Workspace {
             .iter()
             .position(|g| g.id == goal_id)
             .ok_or("目标不存在")?;
-        if self.goals[idx].status != "queued" {
+        if self.goals[idx].status != "queued" || self.goals[idx].execution.is_some() {
             return Err("该目标已经运行或无法运行".into());
         }
         let configured = self.goals[idx].dispatch_mode.is_some();
@@ -357,6 +657,10 @@ impl Workspace {
         } else {
             2
         };
+        let parallelism = parallelism.min(self.free_project_slots()?);
+        if parallelism == 0 {
+            return Err("Execution: Conflict，并发容量已用完".into());
+        }
         let pending_plan = if self.goals[idx].dispatch_mode.as_deref() == Some("leader") {
             let config = snapshot.as_ref().ok_or("目标缺少团队快照")?;
             let plan = demo_plan(config);
@@ -503,7 +807,7 @@ fn valid_goal_template(goal: &Goal) -> bool {
             let Ok(mut template) = config.dispatch(&mode_value, &goal.title) else {
                 return false;
             };
-            if mode == "leader" && goal.status == "done" {
+            if mode == "leader" && (goal.status == "done" || goal.execution.is_some()) {
                 let Ok(mut expanded) = config.expand_plan(&demo_plan(config), 2) else {
                     return false;
                 };
@@ -530,8 +834,65 @@ fn valid_goal_template(goal: &Goal) -> bool {
         })
 }
 
+fn valid_goal_record(goal: &Goal, approval_count: usize) -> bool {
+    if scheduler::validate_dag(&goal.jobs).is_err()
+        || goal.jobs.is_empty()
+        || validate_title(&goal.title).is_err()
+        || goal.title.trim() != goal.title
+        || goal
+            .team_snapshot
+            .as_ref()
+            .is_some_and(|t| validate_offline_team(t).is_err())
+        || !valid_goal_template(goal)
+        || approval_count > 1
+    {
+        return false;
+    }
+    if let Some(e) = &goal.execution {
+        if e.validate().is_err()
+            || e.scope() != &execution_scope(goal.id)
+            || e.jobs() != goal.jobs.as_slice()
+            || e.capacity() != goal_capacity(goal)
+            || e.status() == RunStatus::NotStarted
+            || execution_status(e) != goal.status
+            || (goal.status == "done") != (approval_count == 1)
+        {
+            return false;
+        }
+        return goal.jobs.iter().all(|j| match j.state {
+            Phase::Done => synthetic_output(goal, j.id).is_ok_and(|out| out == j.output),
+            Phase::Stopped => matches!(
+                j.error.as_str(),
+                STOP_REASON | "上次执行中断，确认后可以重试。"
+            ),
+            Phase::Failed => false,
+            Phase::Queued | Phase::Running => true,
+        });
+    }
+    match goal.status.as_str() {
+        "queued" => {
+            goal.jobs.iter().all(|j| {
+                j.state == Phase::Queued
+                    && j.attempt == 0
+                    && j.output.is_empty()
+                    && j.error.is_empty()
+            }) && approval_count == 0
+        }
+        "done" => {
+            goal.jobs.iter().all(|j| {
+                j.state == Phase::Done
+                    && j.attempt >= 1
+                    && j.error.is_empty()
+                    && synthetic_output(goal, j.id).is_ok_and(|out| out == j.output)
+            }) && approval_count == 1
+        }
+        _ => false,
+    }
+}
 pub fn load_workspace(store: &Store) -> Result<Workspace, StoreError> {
-    let mut value = store.load::<Workspace>()?.unwrap_or_default();
+    let loaded = store.load_versioned::<Workspace>()?;
+    let mut value = loaded.value.unwrap_or_default();
+    value.store_revision = loaded.revision;
     if value.team_config.is_none() {
         value.team_config = Some(legacy_team(&value.team).map_err(|_| StoreError::InvalidSchema)?);
     }
@@ -548,64 +909,473 @@ pub fn load_workspace(store: &Store) -> Result<Workspace, StoreError> {
     }
     let ids: std::collections::HashSet<u32> = value.goals.iter().map(|g| g.id).collect();
     let approvals: std::collections::HashSet<u32> = value.approvals.iter().map(|a| a.id).collect();
-    if value.goals.len() > MAX_GOALS
+    if !value.request_ledger.valid(&ids)
+        || value.goals.len() > MAX_GOALS
         || value.events.len() > MAX_EVENTS
         || ids.len() != value.goals.len()
         || ids.contains(&0)
         || value.next_id <= ids.iter().copied().max().unwrap_or(0)
-        || value.next_seq <= value.events.last().map(|e| e.seq).unwrap_or(0)
-        || value.events.iter().any(|e| e.seq == 0)
-        || !value.events.windows(2).all(|p| p[0].seq < p[1].seq)
+        || value
+            .events_discarded
+            .checked_add(value.events.len() as u64)
+            .and_then(|n| n.checked_add(1))
+            != Some(value.next_seq)
+        || (value.events_discarded > 0 && value.events.len() != MAX_EVENTS)
+        || value
+            .events
+            .iter()
+            .enumerate()
+            .any(|(i, e)| value.events_discarded.checked_add(i as u64 + 1) != Some(e.seq))
         || approvals.len() != value.approvals.len()
         || value.approvals.iter().any(|a| {
             a.id != a.goal_id
                 || !ids.contains(&a.goal_id)
                 || !matches!(a.status.as_str(), "pending" | "approved" | "denied")
         })
-        || value.goals.iter().any(|g| {
-            scheduler::validate_dag(&g.jobs).is_err()
-                || g.jobs.is_empty()
-                || validate_title(&g.title).is_err()
-                || g.title.trim() != g.title
-                || g.team_snapshot
-                    .as_ref()
-                    .is_some_and(|t| validate_offline_team(t).is_err())
-                || !valid_goal_template(g)
-                || !matches!(g.status.as_str(), "queued" | "done")
-                || (g.status == "done"
-                    && (!g.jobs.iter().all(|j| j.state == Phase::Done)
-                        || !approvals.contains(&g.id)))
-                || (g.status == "queued"
-                    && (!g.jobs.iter().all(|j| j.state == Phase::Queued)
-                        || approvals.contains(&g.id)))
-        })
+        || value
+            .goals
+            .iter()
+            .any(|g| !valid_goal_record(g, usize::from(approvals.contains(&g.id))))
     {
         return Err(StoreError::InvalidSchema);
     }
     Ok(value)
 }
+pub fn load_workspace_recover(store: &mut Store) -> Result<Workspace, StoreError> {
+    let mut value = load_workspace(store)?;
+    if recover_in_memory(&mut value)? {
+        value.store_revision = store.save_at(value.store_revision, &value)?;
+    }
+    Ok(value)
+}
+fn needs_recovery(e: &Execution) -> bool {
+    e.running_count() != 0 || (!e.paused() && e.jobs().iter().any(|j| j.state == Phase::Queued))
+}
+fn recover_in_memory(value: &mut Workspace) -> Result<bool, StoreError> {
+    let mut changed = false;
+    for idx in 0..value.goals.len() {
+        let Some(e) = value.goals[idx]
+            .execution
+            .as_ref()
+            .filter(|e| needs_recovery(e))
+        else {
+            continue;
+        };
+        let request = execution::Request {
+            scope: execution_scope(value.goals[idx].id),
+            id: e.next_command_id().map_err(|_| StoreError::InvalidSchema)?,
+            command: Command::Recover,
+        };
+        let Transition::Applied { next, receipt } =
+            e.stage(request).map_err(|_| StoreError::InvalidSchema)?
+        else {
+            return Err(StoreError::InvalidSchema);
+        };
+        if !receipt.claims.is_empty() {
+            return Err(StoreError::InvalidSchema);
+        }
+        value
+            .publish_execution(idx, *next, receipt.event.kind)
+            .map_err(|_| StoreError::InvalidSchema)?;
+        changed = true;
+    }
+    Ok(changed)
+}
+#[derive(Default)]
+struct BoundedSize {
+    bytes: usize,
+    exceeded: bool,
+}
+impl std::io::Write for BoundedSize {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > MAX_SNAPSHOT_BYTES - self.bytes {
+            self.exceeded = true;
+            return Err(std::io::Error::other("snapshot size limit"));
+        }
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn bounded_snapshot_size(value: &Workspace) -> Result<usize, StoreError> {
+    let mut counter = BoundedSize::default();
+    let encoded = serde_json::to_writer(&mut counter, value);
+    if counter.exceeded {
+        Err(StoreError::SnapshotTooLarge)
+    } else {
+        encoded?;
+        Ok(counter.bytes)
+    }
+}
+// A pending approval consumes at most one decision event, one new client
+// watermark and one receipt, even at u32/u64 boundaries. Budget conservatively:
+// new event+status+sequence <= 160 bytes, client+receipt (fixed hex IDs/hash,
+// no arbitrary text) <= 384 bytes, plus 96 for separators/enclosing metadata.
+// No credit is taken for event or receipt ejection from their retained tails.
+// This is a byte bound, separate from the explicit client-count limit.
+const APPROVAL_DECISION_HEADROOM: usize = 640;
 
-/// Commit first; if serialization or persistence fail, in-memory state is unchanged.
+fn pending_approval_count(value: &Workspace) -> usize {
+    value
+        .approvals
+        .iter()
+        .filter(|a| a.status == "pending")
+        .count()
+}
+fn reserved_snapshot_size(candidate: &Workspace) -> Result<usize, StoreError> {
+    let raw = bounded_snapshot_size(candidate)?;
+    let recover_size = if candidate
+        .goals
+        .iter()
+        .any(|g| g.execution.as_ref().is_some_and(needs_recovery))
+    {
+        let mut probe = candidate.clone();
+        recover_in_memory(&mut probe)?;
+        bounded_snapshot_size(&probe)?
+    } else {
+        raw
+    };
+    raw.max(recover_size)
+        .checked_add(pending_approval_count(candidate).saturating_mul(APPROVAL_DECISION_HEADROOM))
+        .ok_or(StoreError::SnapshotTooLarge)
+}
+fn ensure_recoverable(previous: &Workspace, candidate: &Workspace) -> Result<(), StoreError> {
+    if pending_approval_count(candidate) == 0
+        && !candidate
+            .goals
+            .iter()
+            .any(|g| g.execution.as_ref().is_some_and(needs_recovery))
+    {
+        return Ok(());
+    }
+    let reserved = reserved_snapshot_size(candidate)?;
+    if reserved <= MAX_SNAPSHOT_BYTES {
+        return Ok(());
+    }
+    // A legacy snapshot admitted before this invariant may already be too
+    // full to reserve its decisions. Preserve safe progress whenever an
+    // existing decision reduces—not increases—the unpaid reserve deficit.
+    // Never admit new pending approvals or give credit for missing recovery.
+    if pending_approval_count(candidate) < pending_approval_count(previous)
+        && reserved_snapshot_size(previous).is_ok_and(|old| reserved <= old)
+        && candidate
+            .approvals
+            .iter()
+            .filter(|a| a.status == "pending")
+            .all(|a| {
+                previous
+                    .approvals
+                    .iter()
+                    .any(|p| p.id == a.id && p.status == "pending")
+            })
+    {
+        return Ok(());
+    }
+    Err(StoreError::SnapshotTooLarge)
+}
+fn store_message(error: StoreError) -> String {
+    match error {
+        StoreError::StaleSnapshot => {
+            "另一实例已更新工作区，请重启此预览以重新加载；当前操作未保存".into()
+        }
+        StoreError::SnapshotTooLarge => {
+            "当前工作区或其启动恢复及待验收决策记录将超过本地快照上限，操作未保存。".into()
+        }
+        _ => "本地存储失败，操作未保存".into(),
+    }
+}
+pub(crate) fn confirm_current(store: &Store, state: &Workspace) -> Result<(), StoreError> {
+    store.check_current_at(state.store_revision)
+}
+
+/// Keep business rejection separate from an uncertain storage outcome.
+/// Store ownership is required across the read, candidate mutation and CAS.
+pub(crate) enum TransactionError {
+    Domain(String),
+    Store(StoreError),
+}
+pub(crate) fn transact_checked<T>(
+    store: &mut Store,
+    state: &mut Workspace,
+    action: impl FnOnce(&mut Workspace) -> Result<T, String>,
+) -> Result<T, TransactionError> {
+    confirm_current(store, state).map_err(TransactionError::Store)?;
+    let mut next = state.clone();
+    let result = match action(&mut next) {
+        Ok(result) => result,
+        Err(message) => {
+            // Do not describe a stale in-memory transition as definite.
+            confirm_current(store, state).map_err(TransactionError::Store)?;
+            return Err(TransactionError::Domain(message));
+        }
+    };
+    if next == *state {
+        confirm_current(store, state).map_err(TransactionError::Store)?;
+        return Ok(result);
+    }
+    ensure_recoverable(state, &next).map_err(TransactionError::Store)?;
+    next.store_revision = store
+        .save_at(state.store_revision, &next)
+        .map_err(TransactionError::Store)?;
+    *state = next;
+    Ok(result)
+}
+
 pub fn transact<T>(
     store: &mut Store,
     state: &mut Workspace,
     action: impl FnOnce(&mut Workspace) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut next = state.clone();
-    let result = action(&mut next)?;
-    store.save(&next).map_err(|e| match e {
-        StoreError::StaleSnapshot => {
-            "另一实例已更新工作区，请重启此预览以重新加载；当前操作未保存".to_owned()
-        }
-        _ => "本地存储失败，操作未保存".to_owned(),
-    })?;
-    *state = next;
-    Ok(result)
+    transact_checked(store, state, action).map_err(|e| match e {
+        TransactionError::Domain(message) => message,
+        TransactionError::Store(error) => store_message(error),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn issue(w: &mut Workspace, id: u32, action: &str, job: Option<u32>, attempt: Option<u32>) {
+        let command = w
+            .goals
+            .iter()
+            .find(|g| g.id == id)
+            .unwrap()
+            .execution
+            .as_ref()
+            .map_or(1, |e| e.next_command_id().unwrap());
+        w.execution_command(id, command, action, job, attempt)
+            .unwrap();
+    }
+    #[test]
+    fn new_commit_reserves_exact_headroom_for_multi_goal_recovery() {
+        let mut store = Store::memory().unwrap();
+        let mut w = Workspace::default();
+        let a = w.add_goal("active").unwrap();
+        let b = w.add_goal("another").unwrap();
+        issue(&mut w, a, "start", None, None);
+        issue(&mut w, b, "start", None, None);
+        issue(&mut w, a, "claim", None, None);
+        issue(&mut w, b, "claim", None, None);
+        w.store_revision = store.save_at(w.store_revision, &w).unwrap();
+        let revision = w.store_revision;
+        let mut probe = w.clone();
+        assert!(recover_in_memory(&mut probe).unwrap());
+        let recovered_len = bounded_snapshot_size(&probe).unwrap();
+        let initial_len = bounded_snapshot_size(&w).unwrap();
+        assert!(recovered_len > initial_len + 1);
+        let pad = MAX_SNAPSHOT_BYTES - recovered_len;
+        assert!(
+            transact(&mut store, &mut w, |s| {
+                s.events[0].message.push_str(&"x".repeat(pad + 1));
+                assert!(bounded_snapshot_size(s).unwrap() < MAX_SNAPSHOT_BYTES);
+                Ok(())
+            })
+            .unwrap_err()
+            .contains("快照上限")
+        );
+        assert_eq!(w.store_revision, revision);
+        assert_eq!(
+            bounded_snapshot_size(&load_workspace(&store).unwrap()).unwrap(),
+            initial_len
+        );
+        transact(&mut store, &mut w, |s| {
+            s.events[0].message.push_str(&"x".repeat(pad));
+            Ok(())
+        })
+        .unwrap();
+        drop(w);
+        drop(probe);
+        let recovered = load_workspace_recover(&mut store).unwrap();
+        assert_eq!(
+            bounded_snapshot_size(&recovered).unwrap(),
+            MAX_SNAPSHOT_BYTES
+        );
+        assert!(
+            recovered
+                .goals
+                .iter()
+                .all(|g| g.jobs.iter().all(|j| j.state != Phase::Running))
+        );
+        let revision = recovered.store_revision;
+        drop(recovered);
+        assert_eq!(
+            load_workspace_recover(&mut store).unwrap().store_revision,
+            revision
+        );
+    }
+    #[test]
+    fn pending_decisions_and_durable_receipts_fit_at_admitted_byte_boundary() {
+        use crate::service::{
+            MutationRoute, ReceiptStatus, apply_json_idempotent, lookup_receipt_current,
+        };
+        let mut store = Store::memory().unwrap();
+        let mut w = Workspace::default();
+        let a = w.add_goal("approval one").unwrap();
+        let b = w.add_goal("approval two").unwrap();
+        w.run_demo(a).unwrap();
+        w.run_demo(b).unwrap();
+        let size = bounded_snapshot_size(&w).unwrap();
+        let target = MAX_SNAPSHOT_BYTES - 2 * APPROVAL_DECISION_HEADROOM;
+        w.events[0].message.push_str(&"x".repeat(target - size));
+        assert_eq!(reserved_snapshot_size(&w).unwrap(), MAX_SNAPSHOT_BYTES);
+        w.store_revision = store.save_at(w.store_revision, &w).unwrap();
+        let rev = w.store_revision;
+        assert!(matches!(
+            transact_checked(&mut store, &mut w, |next| {
+                next.events[0].message.push('x');
+                Ok(())
+            }),
+            Err(TransactionError::Store(StoreError::SnapshotTooLarge))
+        ));
+        assert_eq!(w.store_revision, rev);
+        for (n, (id, decision)) in [(a, "approve"), (b, "deny")].into_iter().enumerate() {
+            let client = format!("{:032x}", n + 1);
+            let body =
+                serde_json::to_vec(&serde_json::json!({"id":id,"decision":decision})).unwrap();
+            let before = bounded_snapshot_size(&w).unwrap();
+            apply_json_idempotent(
+                &mut store,
+                &mut w,
+                MutationRoute::Approval,
+                &body,
+                0,
+                &client,
+                u64::MAX,
+            )
+            .unwrap();
+            assert!(
+                bounded_snapshot_size(&w).unwrap().saturating_sub(before)
+                    <= APPROVAL_DECISION_HEADROOM
+            );
+            assert!(matches!(
+                lookup_receipt_current(&store, &w, &client, u64::MAX).unwrap(),
+                ReceiptStatus::Applied { .. }
+            ));
+        }
+        let loaded = load_workspace_recover(&mut store).unwrap();
+        assert_eq!(
+            loaded
+                .approvals
+                .iter()
+                .map(|a| a.status.as_str())
+                .collect::<Vec<_>>(),
+            vec!["approved", "denied"]
+        );
+        assert_eq!(pending_approval_count(&loaded), 0);
+    }
+    #[test]
+    fn legacy_pending_approval_can_progress_without_worsening_reserve_deficit() {
+        use crate::service::{MutationRoute, apply_json_idempotent};
+        let mut store = Store::memory().unwrap();
+        let mut w = Workspace::default();
+        let a = w.add_goal("one").unwrap();
+        let b = w.add_goal("two").unwrap();
+        w.run_demo(a).unwrap();
+        w.run_demo(b).unwrap();
+        let bytes = bounded_snapshot_size(&w).unwrap();
+        w.events[0]
+            .message
+            .push_str(&"x".repeat(MAX_SNAPSHOT_BYTES - 900 - bytes));
+        assert!(reserved_snapshot_size(&w).unwrap() > MAX_SNAPSHOT_BYTES);
+        w.store_revision = store.save_at(w.store_revision, &w).unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({"id":a,"decision":"approve"})).unwrap();
+        apply_json_idempotent(
+            &mut store,
+            &mut w,
+            MutationRoute::Approval,
+            &body,
+            0,
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(pending_approval_count(&w), 1);
+        let body = serde_json::to_vec(&serde_json::json!({"id":b,"decision":"deny"})).unwrap();
+        apply_json_idempotent(
+            &mut store,
+            &mut w,
+            MutationRoute::Approval,
+            &body,
+            0,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(
+            pending_approval_count(&load_workspace_recover(&mut store).unwrap()),
+            0
+        );
+    }
+    #[test]
+    fn project_capacity_and_old_claim_replay() {
+        let mut w = Workspace::default();
+        let a = w.add_goal_with_mode("A", "all", None).unwrap();
+        let b = w.add_goal_with_mode("B", "all", None).unwrap();
+        issue(&mut w, a, "start", None, None);
+        issue(&mut w, b, "start", None, None);
+        issue(&mut w, a, "claim", None, None);
+        issue(&mut w, b, "claim", None, None);
+        assert_eq!(w.running_jobs(), 2);
+        assert_eq!(w.goals[1].execution.as_ref().unwrap().running_count(), 0);
+        let id = w.goals[0]
+            .jobs
+            .iter()
+            .find(|j| j.state == Phase::Running)
+            .unwrap()
+            .id;
+        issue(&mut w, a, "finish", Some(id), Some(1));
+        assert_eq!(w.running_jobs(), 1);
+        let before = w.clone();
+        w.execution_command(b, 2, "claim", None, None).unwrap();
+        assert_eq!(w, before);
+        issue(&mut w, b, "claim", None, None);
+        assert_eq!(w.running_jobs(), 2);
+    }
+    #[test]
+    fn incremental_leader_plan_closes_and_preserves_approval_uniqueness() {
+        let mut st = Store::memory().unwrap();
+        let mut w = Workspace::default();
+        let id = transact(&mut st, &mut w, |s| {
+            s.add_goal_with_mode("leader", "leader", None)
+        })
+        .unwrap();
+        transact(&mut st, &mut w, |s| {
+            s.execution_command(id, 1, "start", None, None)
+        })
+        .unwrap();
+        while w.goals[0].status != "done" {
+            issue(&mut w, id, "claim", None, None);
+            let running: Vec<_> = w.goals[0]
+                .jobs
+                .iter()
+                .filter(|j| j.state == Phase::Running)
+                .map(|j| (j.id, j.attempt))
+                .collect();
+            assert!(!running.is_empty());
+            for (j, a) in running {
+                issue(&mut w, id, "finish", Some(j), Some(a));
+            }
+        }
+        assert_eq!(w.approvals.len(), 1);
+        assert!(valid_goal_record(&w.goals[0], 1));
+        let goal = w.goals[0].clone();
+        assert!(w.run_demo(id).is_err());
+        assert_eq!(w.goals[0], goal);
+    }
+    #[test]
+    fn event_rollover_remains_contiguous() {
+        let mut w = Workspace::default();
+        for i in 0..MAX_EVENTS + 3 {
+            w.event("test", i.to_string()).unwrap();
+        }
+        assert_eq!(w.events.len(), MAX_EVENTS);
+        assert_eq!(w.events_discarded, 3);
+        assert_eq!(w.events[0].seq, 4);
+        assert_eq!(w.next_seq as usize, MAX_EVENTS + 4);
+    }
     #[test]
     fn stale_team_edit_is_rejected() {
         let mut st = Store::memory().unwrap();

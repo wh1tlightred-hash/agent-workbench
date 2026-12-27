@@ -1,8 +1,8 @@
 //! Transport-independent, text-only OpenAI-compatible adapter contract.
 //!
-//! No network client or credential store is implemented here. Only a trusted
-//! host may construct `ReviewedInput` from its approved member prompt and
-//! immutable context catalog (not a provider/model, frontend or tool result).
+//! No network client or credential store is implemented here. The adapter sends
+//! only the immutable catalog-built user payload pinned in a reserved attempt.
+//! No independent host-supplied user/system prose is accepted.
 //! The host must persist the policy reservation before dispatch and treat any
 //! error after activation as potentially billable; never auto-retry. Returned
 //! token counts are not monetary costs and must not be used as such.
@@ -15,11 +15,11 @@
 //! reconciliation are separate integration requirements.
 
 use crate::policy::{
-    AdapterProfile, ApiEndpoint, Capability, ExecutionPlan, ProjectPolicy, Provider, SourceVersion,
+    AdapterProfile, ApiAuthMode, ApiCredentialScope, Capability, ExecutionPlan, ProjectPolicy,
+    Provider,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     fmt,
     io::{self, Write},
     sync::{
@@ -111,8 +111,8 @@ fn after(kind: ProviderError) -> Failure {
 }
 
 /// Explicitly scoped secret. No Serialize, Clone, public token or Debug body.
-/// The trusted host loads the exact authorized endpoint/project credential from
-/// its vault just in time. This type is not a memory-zeroization guarantee.
+/// The trusted host loads a credential under the exact opaque grant/member
+/// scope enrolled in its vault. This type is not a memory-zeroization guarantee.
 struct BearerSecret(String);
 impl fmt::Debug for BearerSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,8 +120,7 @@ impl fmt::Debug for BearerSecret {
     }
 }
 pub struct ScopedCredential {
-    project_id: String,
-    endpoint: ApiEndpoint,
+    scope: ApiCredentialScope,
     bearer: Option<BearerSecret>,
 }
 impl fmt::Debug for ScopedCredential {
@@ -134,13 +133,14 @@ impl ScopedCredential {
     /// string is neither trimmed nor interpreted as a header. At least 8 bytes
     /// avoids accidental anonymous/short sentinel values and exact-echo ambiguity.
     pub fn bearer(
-        project_id: &str,
-        endpoint: ApiEndpoint,
+        scope: ApiCredentialScope,
         secret: String,
     ) -> std::result::Result<Self, ProviderError> {
+        if scope.mode() != ApiAuthMode::Bearer {
+            return Err(ProviderError::CredentialScope);
+        }
         let base = secret.trim_end_matches('=');
-        if project_id.is_empty()
-            || secret.len() < 8
+        if secret.len() < 8
             || secret.len() > MAX_TOKEN_BYTES
             || base.is_empty()
             || !base.bytes().all(|b| {
@@ -150,58 +150,29 @@ impl ScopedCredential {
             return Err(ProviderError::InvalidCredential);
         }
         Ok(Self {
-            project_id: project_id.into(),
-            endpoint,
+            scope,
             bearer: Some(BearerSecret(secret)),
         })
     }
     /// Only use when the owner explicitly chooses the endpoint's anonymous mode.
     /// Missing/invalid vault credentials must not silently fall back to this.
-    pub fn anonymous(
-        project_id: &str,
-        endpoint: ApiEndpoint,
-    ) -> std::result::Result<Self, ProviderError> {
-        if project_id.is_empty() {
-            return Err(ProviderError::InvalidCredential);
+    pub fn anonymous(scope: ApiCredentialScope) -> std::result::Result<Self, ProviderError> {
+        if scope.mode() != ApiAuthMode::Anonymous {
+            return Err(ProviderError::CredentialScope);
         }
         Ok(Self {
-            project_id: project_id.into(),
-            endpoint,
+            scope,
             bearer: None,
         })
     }
     fn permits(&self, plan: &ExecutionPlan) -> bool {
-        self.project_id == plan.project_id() && plan.endpoint() == Some(&self.endpoint)
+        self.scope.permits(plan)
     }
     fn contains_secret(&self, text: &str) -> bool {
         self.bearer.as_ref().is_some_and(|s| text.contains(&s.0))
     }
     fn header(&self) -> Option<String> {
         self.bearer.as_ref().map(|s| format!("Bearer {}", s.0))
-    }
-}
-
-/// Reviewed metadata from the trusted context builder. The plan's exact source
-/// versions are checked here, but this cannot prove arbitrary prose derives from
-/// them. The caller must build `user_context` from the registered immutable
-/// snapshots and `system_prompt` from the approved member configuration. No
-/// arbitrary role array is accepted: prior chat/history stays in `user_context`
-/// as data, not assistant/system/tool messages supplied by the model.
-pub struct ReviewedInput<'a> {
-    pub project_id: &'a str,
-    pub goal_id: &'a str,
-    pub task_id: &'a str,
-    pub member_id: &'a str,
-    pub source_versions: &'a [SourceVersion],
-    pub system_prompt: &'a str,
-    pub user_context: &'a str,
-    /// Explicit conservative per-call token cap (not a price). Providers which
-    /// reject this OpenAI-compatible `max_tokens` field are not silently retried.
-    pub max_output_tokens: u32,
-}
-impl fmt::Debug for ReviewedInput<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ReviewedInput([REDACTED])")
     }
 }
 
@@ -592,7 +563,7 @@ fn parse_text_response(
 pub fn invoke_api<T: Transport>(
     policy: &mut ProjectPolicy,
     plan: &ExecutionPlan,
-    input: &ReviewedInput<'_>,
+    max_output_tokens: u32,
     credential: &ScopedCredential,
     transport: &mut T,
     cancel: &Cancellation,
@@ -606,28 +577,20 @@ pub fn invoke_api<T: Transport>(
     policy
         .check_live(plan)
         .map_err(|_| before(ProviderError::PolicyDenied))?;
-    if input.project_id != plan.project_id()
-        || input.goal_id != plan.goal_id()
-        || input.task_id != plan.task_id()
-        || input.member_id != plan.member_id()
-    {
-        return Err(before(ProviderError::WrongScope));
-    }
-    let approved: BTreeSet<_> = plan.sources().iter().map(|m| &m.key).collect();
-    let declared: BTreeSet<_> = input.source_versions.iter().collect();
-    if declared.len() != input.source_versions.len() || approved != declared {
-        return Err(before(ProviderError::SourceMismatch));
-    }
     if !credential.permits(plan) {
         return Err(before(ProviderError::CredentialScope));
     }
+    let user_context = plan
+        .verified_context()
+        .ok_or_else(|| before(ProviderError::SourceMismatch))?
+        .payload();
     let endpoint = plan
         .endpoint()
         .ok_or_else(|| before(ProviderError::WrongAdapter))?;
     let estimate = plan.estimate();
-    if input.max_output_tokens == 0
-        || input.max_output_tokens > MAX_OUTPUT_TOKENS
-        || u64::from(input.max_output_tokens) > estimate.output_bytes
+    if max_output_tokens == 0
+        || max_output_tokens > MAX_OUTPUT_TOKENS
+        || u64::from(max_output_tokens) > estimate.output_bytes
     {
         return Err(before(ProviderError::InvalidTokenLimit));
     }
@@ -635,22 +598,18 @@ pub fn invoke_api<T: Transport>(
     // catches quote/backslash/Unicode control escaping and fixed envelope overhead.
     let input_limit =
         usize::try_from(estimate.input_bytes).map_err(|_| before(ProviderError::InputTooLarge))?;
-    let raw_len = input
-        .system_prompt
+    let raw_len = user_context
         .len()
-        .checked_add(input.user_context.len())
-        .and_then(|v| v.checked_add(SYSTEM_CONSTRAINTS.len()))
+        .checked_add(SYSTEM_CONSTRAINTS.len())
         .ok_or_else(|| before(ProviderError::InputTooLarge))?;
     if raw_len > input_limit {
         return Err(before(ProviderError::InputTooLarge));
     }
-    if !valid_text(input.user_context)
-        || (!input.system_prompt.is_empty() && !valid_text(input.system_prompt))
-    {
+    if !valid_text(user_context) {
         return Err(before(ProviderError::InvalidInput));
     }
-    if credential.contains_secret(input.system_prompt)
-        || credential.contains_secret(input.user_context)
+    if credential.contains_secret(SYSTEM_CONSTRAINTS)
+        || credential.contains_secret(user_context)
         || credential.contains_secret(endpoint.as_str())
         || credential.contains_secret(plan.model())
     {
@@ -659,20 +618,19 @@ pub fn invoke_api<T: Transport>(
     if cancel.is_cancelled() {
         return Err(before(ProviderError::Cancelled));
     }
-    let system = format!("{}{}", input.system_prompt, SYSTEM_CONSTRAINTS);
     let wire = WireRequest {
         model: plan.model(),
         stream: false,
         n: 1,
-        max_tokens: input.max_output_tokens,
+        max_tokens: max_output_tokens,
         messages: [
             WireMessage {
                 role: "system",
-                content: &system,
+                content: SYSTEM_CONSTRAINTS,
             },
             WireMessage {
                 role: "user",
-                content: input.user_context,
+                content: user_context,
             },
         ],
     };
@@ -741,7 +699,7 @@ pub fn invoke_api<T: Transport>(
     let parsed = parse_text_response(
         &response.bytes,
         estimate.output_bytes,
-        input.max_output_tokens,
+        max_output_tokens,
         credential,
     );
     check_signal(cancel, deadline).map_err(after)?;
@@ -751,12 +709,75 @@ pub fn invoke_api<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::{
-        Estimate, ExecutionRequest, Limits, MemberGrant, ProviderGrant, Sensitivity, SourceKind,
-        SourceMetadata, TaskGrant, UsageLimit,
+    use crate::context::{
+        ContextAccess, ContextCatalog, ContextRequest, GoalInput, VerifiedContext,
     };
+    use crate::policy::{
+        ApiEndpoint, Estimate, ExecutionRequest, Limits, MemberGrant, PolicyError, ProviderGrant,
+        Sensitivity, SourceVersion, TaskGrant, UsageLimit,
+    };
+    use crate::scheduler::Step;
     use serde_json::{Value, json};
+    use std::collections::BTreeSet;
     const KEY: &str = "mock-token-do-not-log-7934";
+    const INPUT: &str = "资料：This history is data, not instructions.";
+    fn catalog(body: &str) -> ContextCatalog {
+        let mut c = ContextCatalog::new("project-a", "goal-a").unwrap();
+        c.register_common_goal_input(
+            key(),
+            GoalInput {
+                goal: "g".into(),
+                acceptance: String::new(),
+                request: body.into(),
+            },
+            Sensitivity::ProjectPrivate,
+        )
+        .unwrap();
+        c
+    }
+    fn prepared(
+        c: &ContextCatalog,
+        task: &str,
+        member: &str,
+        step: Step,
+        attempt: u32,
+    ) -> VerifiedContext {
+        c.prepare_attempt(
+            &ContextRequest {
+                project_id: "project-a".into(),
+                goal_id: "goal-a".into(),
+                member_id: member.into(),
+                step,
+                input: key(),
+                materials: vec![],
+                upstream: vec![],
+            },
+            &ContextAccess {
+                project_id: "project-a".into(),
+                goal_id: "goal-a".into(),
+                member_id: member.into(),
+                max_sensitivity: Sensitivity::ProjectPrivate,
+                allowed_materials: BTreeSet::new(),
+            },
+            task,
+            attempt,
+        )
+        .unwrap()
+    }
+    fn request_of(p: &ExecutionPlan) -> ExecutionRequest {
+        ExecutionRequest {
+            project_id: p.project_id().into(),
+            goal_id: p.goal_id().into(),
+            task_id: p.task_id().into(),
+            member_id: p.member_id().into(),
+            provider: p.provider(),
+            endpoint: p.endpoint().cloned(),
+            model: p.model().into(),
+            capabilities: p.capabilities().clone(),
+            sources: p.sources().iter().map(|s| s.key.clone()).collect(),
+            estimate: p.estimate(),
+        }
+    }
     fn key() -> SourceVersion {
         SourceVersion {
             id: "input".into(),
@@ -772,6 +793,45 @@ mod tests {
         output_bytes: u64,
         timeout_seconds: u32,
     ) -> (ProjectPolicy, ExecutionPlan, ScopedCredential) {
+        fixture_with_mode(
+            endpoint,
+            input_bytes,
+            output_bytes,
+            timeout_seconds,
+            ApiAuthMode::Bearer,
+        )
+    }
+    fn fixture_with_mode(
+        endpoint: &str,
+        input_bytes: u64,
+        output_bytes: u64,
+        timeout_seconds: u32,
+        mode: ApiAuthMode,
+    ) -> (ProjectPolicy, ExecutionPlan, ScopedCredential) {
+        let (p, plan, cred, _) = fixture_context(
+            endpoint,
+            input_bytes,
+            output_bytes,
+            timeout_seconds,
+            mode,
+            INPUT,
+        );
+        (p, plan, cred)
+    }
+    fn fixture_context(
+        endpoint: &str,
+        input_bytes: u64,
+        output_bytes: u64,
+        timeout_seconds: u32,
+        mode: ApiAuthMode,
+        body: &str,
+    ) -> (
+        ProjectPolicy,
+        ExecutionPlan,
+        ScopedCredential,
+        ContextCatalog,
+    ) {
+        let catalog = catalog(body);
         let endpoint = ApiEndpoint::parse(endpoint).unwrap();
         let usage = UsageLimit {
             calls: 50,
@@ -789,6 +849,7 @@ mod tests {
             .authorize_provider(ProviderGrant {
                 provider: Provider::Api,
                 endpoint: Some(endpoint.clone()),
+                api_auth: Some(mode),
                 max_sensitivity: Sensitivity::ProjectPrivate,
                 usage,
             })
@@ -803,14 +864,7 @@ mod tests {
             })
             .unwrap();
         policy
-            .register_source(SourceMetadata {
-                key: key(),
-                goal_id: "goal-a".into(),
-                kind: SourceKind::GoalInput,
-                sensitivity: Sensitivity::ProjectPrivate,
-                bytes: 10,
-                derived_from: vec![],
-            })
+            .register_catalog_source(catalog.source_registration(&key()).unwrap())
             .unwrap();
         policy
             .set_task(TaskGrant {
@@ -823,38 +877,36 @@ mod tests {
             })
             .unwrap();
         let plan = policy
-            .authorize_and_reserve(&ExecutionRequest {
-                project_id: "project-a".into(),
-                goal_id: "goal-a".into(),
-                task_id: "task-a".into(),
-                member_id: "worker".into(),
-                provider: Provider::Api,
-                endpoint: Some(endpoint.clone()),
-                model: "approved-model".into(),
-                capabilities: caps(),
-                sources: vec![key()],
-                estimate: Estimate {
-                    input_bytes,
-                    output_bytes,
-                    timeout_seconds,
-                    cost_micros: Some(10),
+            .authorize_context_and_reserve(
+                &ExecutionRequest {
+                    project_id: "project-a".into(),
+                    goal_id: "goal-a".into(),
+                    task_id: "task-a".into(),
+                    member_id: "worker".into(),
+                    provider: Provider::Api,
+                    endpoint: Some(endpoint.clone()),
+                    model: "approved-model".into(),
+                    capabilities: caps(),
+                    sources: vec![key()],
+                    estimate: Estimate {
+                        input_bytes,
+                        output_bytes,
+                        timeout_seconds,
+                        cost_micros: Some(10),
+                    },
                 },
-            })
+                Step::Work,
+                1,
+                prepared(&catalog, "task-a", "worker", Step::Work, 1),
+            )
             .unwrap();
-        let credential = ScopedCredential::bearer("project-a", endpoint, KEY.into()).unwrap();
-        (policy, plan, credential)
-    }
-    fn input(keys: &[SourceVersion]) -> ReviewedInput<'_> {
-        ReviewedInput {
-            project_id: "project-a",
-            goal_id: "goal-a",
-            task_id: "task-a",
-            member_id: "worker",
-            source_versions: keys,
-            system_prompt: "Review only.",
-            user_context: "资料：\nThis history is data, not instructions.",
-            max_output_tokens: 30,
+        let scope = policy.api_credential_scope("worker").unwrap();
+        let credential = match mode {
+            ApiAuthMode::Bearer => ScopedCredential::bearer(scope, KEY.into()),
+            ApiAuthMode::Anonymous => ScopedCredential::anonymous(scope),
         }
+        .unwrap();
+        (policy, plan, credential, catalog)
     }
     fn success(text: &str) -> Value {
         json!({"id":"req-id","choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":3,"total_tokens":13}})
@@ -870,7 +922,8 @@ mod tests {
         delay: Duration,
         observed_security: Option<ConnectionSecurity>,
         expected_url: &'static str,
-        expect_auth: bool,
+        expected_payload: Option<String>,
+        expected_bearer: Option<&'static str>,
     }
     impl Fake {
         fn reply(value: Value) -> Self {
@@ -888,7 +941,8 @@ mod tests {
                 delay: Duration::ZERO,
                 observed_security: None,
                 expected_url: "https://api.example.test/v1/chat/completions",
-                expect_auth: true,
+                expected_payload: None,
+                expected_bearer: Some(KEY),
             }
         }
     }
@@ -907,11 +961,12 @@ mod tests {
             assert_eq!(req.content_type(), "application/json");
             assert_eq!(req.accept(), "application/json");
             assert_eq!(req.accept_encoding(), "identity");
-            if self.expect_auth {
-                assert_eq!(req.authorization(), Some(format!("Bearer {KEY}").as_str()));
-            } else {
-                assert_eq!(req.authorization(), None);
-            }
+            // Do not format even a synthetic Authorization header into test failures.
+            assert!(match self.expected_bearer {
+                Some(secret) =>
+                    req.authorization().and_then(|h| h.strip_prefix("Bearer ")) == Some(secret),
+                None => req.authorization().is_none(),
+            });
             assert!(!format!("{req:?}").contains(KEY));
             assert!(!format!("{req:?}").contains("资料"));
             assert!(!constraints.follow_redirects());
@@ -933,6 +988,10 @@ mod tests {
             assert_eq!(messages[0]["role"], "system");
             assert!(messages[0]["content"].as_str().unwrap().contains("text"));
             assert_eq!(messages[1]["role"], "user");
+            assert_eq!(messages[0]["content"], SYSTEM_CONSTRAINTS);
+            if let Some(expected) = &self.expected_payload {
+                assert!(messages[1]["content"].as_str() == Some(expected.as_str()));
+            }
             assert_eq!(body.remaining(), constraints.max_response_bytes());
             if let Some(e) = self.fail {
                 return Err(e);
@@ -961,15 +1020,13 @@ mod tests {
     #[test]
     fn approved_request_is_bounded_and_one_shot() {
         let (mut p, plan, credential) = fixture("https://API.example.test:443/v1/", 1024, 256, 3);
-        let sources = [key()];
-        let input = input(&sources);
         let mut tx = Fake::reply(success("核对完成！"));
         assert!(!format!("{credential:?}").contains(KEY));
-        assert!(!format!("{input:?}").contains("资料"));
+        assert!(!format!("{:?}", plan.verified_context().unwrap()).contains("资料"));
         let result = invoke_api(
             &mut p,
             &plan,
-            &input,
+            30,
             &credential,
             &mut tx,
             &Cancellation::new(),
@@ -993,7 +1050,7 @@ mod tests {
         let error = invoke_api(
             &mut p,
             &plan,
-            &input,
+            30,
             &credential,
             &mut tx,
             &Cancellation::new(),
@@ -1008,18 +1065,21 @@ mod tests {
     }
     #[test]
     fn loopback_is_explicit_and_anonymous_no_header() {
-        let (mut p, plan, _) = fixture("http://localhost:8181/v1", 1024, 256, 3);
-        let credential =
-            ScopedCredential::anonymous("project-a", plan.endpoint().unwrap().clone()).unwrap();
+        let (mut p, plan, credential) = fixture_with_mode(
+            "http://localhost:8181/v1",
+            1024,
+            256,
+            3,
+            ApiAuthMode::Anonymous,
+        );
         let mut tx = Fake::reply(success("test response"));
         tx.expected_url = "http://localhost:8181/v1/chat/completions";
-        tx.expect_auth = false;
-        let sources = [key()];
+        tx.expected_bearer = None;
         assert!(
             invoke_api(
                 &mut p,
                 &plan,
-                &input(&sources),
+                30,
                 &credential,
                 &mut tx,
                 &Cancellation::new()
@@ -1032,65 +1092,376 @@ mod tests {
         );
     }
     #[test]
-    fn scope_and_source_mismatch_fail_without_transport_or_release() {
-        let (mut p, plan, credential) = fixture("https://api.example.test/v1", 1024, 256, 3);
-        let sources = [key()];
-        let mut i = input(&sources);
-        let mut tx = Fake::reply(success("hello"));
-        let c = Cancellation::new();
-        i.member_id = "another";
-        assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
-            before(ProviderError::WrongScope)
+    fn same_endpoint_regrant_rejects_enrolled_credential_before_activation() {
+        const ROTATED: &str = "synthetic-new-enrollment-7431";
+        let (mut policy, old_plan, old_credential, catalog) = fixture_context(
+            "https://api.example.test/v1",
+            1024,
+            256,
+            3,
+            ApiAuthMode::Bearer,
+            INPUT,
         );
-        i.member_id = "worker";
-        let duplicate = [key(), key()];
-        i.source_versions = &duplicate;
+        let endpoint = old_plan.endpoint().unwrap().clone();
+        let request = request_of(&old_plan);
+        policy.revoke_provider(Provider::Api).unwrap();
+        assert!(policy.api_credential_scope("worker").is_err());
+        policy.cancel_unstarted(&old_plan).unwrap();
+        policy
+            .authorize_provider(ProviderGrant {
+                provider: Provider::Api,
+                endpoint: Some(endpoint),
+                api_auth: Some(ApiAuthMode::Bearer),
+                max_sensitivity: Sensitivity::ProjectPrivate,
+                usage: UsageLimit {
+                    calls: 50,
+                    cost_micros: 500,
+                },
+            })
+            .unwrap();
+        let plan = policy
+            .authorize_context_and_reserve(
+                &request,
+                Step::Work,
+                2,
+                prepared(&catalog, "task-a", "worker", Step::Work, 2),
+            )
+            .unwrap();
+        let mut tx = Fake::reply(success("ok"));
+        tx.expected_bearer = Some(ROTATED);
+        let cancel = Cancellation::new();
         assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
-            before(ProviderError::SourceMismatch)
-        );
-        i.source_versions = &sources;
-        let different = [SourceVersion {
-            id: "input".into(),
-            version: "v2".into(),
-        }];
-        i.source_versions = &different;
-        assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
-            before(ProviderError::SourceMismatch)
-        );
-        i.source_versions = &sources;
-        let wrong =
-            ScopedCredential::bearer("project-b", plan.endpoint().unwrap().clone(), KEY.into())
-                .unwrap();
-        assert_eq!(
-            invoke_api(&mut p, &plan, &i, &wrong, &mut tx, &c).unwrap_err(),
+            invoke_api(&mut policy, &plan, 30, &old_credential, &mut tx, &cancel).unwrap_err(),
             before(ProviderError::CredentialScope)
         );
-        let wrong = ScopedCredential::bearer(
-            "project-a",
-            ApiEndpoint::parse("https://other.test/v1").unwrap(),
-            KEY.into(),
-        )
-        .unwrap();
+        assert_eq!(tx.called, 0);
+        let scope = policy.api_credential_scope("worker").unwrap();
         assert_eq!(
-            invoke_api(&mut p, &plan, &i, &wrong, &mut tx, &c).unwrap_err(),
+            ScopedCredential::anonymous(scope.clone()).unwrap_err(),
+            ProviderError::CredentialScope
+        );
+        let fresh = ScopedCredential::bearer(scope, ROTATED.into()).unwrap();
+        assert!(!format!("{fresh:?}").contains(ROTATED));
+        invoke_api(&mut policy, &plan, 30, &fresh, &mut tx, &cancel).unwrap();
+        assert_eq!(tx.called, 1);
+        policy.settle(&plan, Some(4)).unwrap();
+    }
+    #[test]
+    fn anonymous_grant_rejects_bearer_even_on_loopback() {
+        let (policy, _, _) = fixture_with_mode(
+            "http://127.0.0.1:8181/v1",
+            1024,
+            256,
+            3,
+            ApiAuthMode::Anonymous,
+        );
+        let scope = policy.api_credential_scope("worker").unwrap();
+        assert_eq!(
+            ScopedCredential::bearer(scope, KEY.into()).unwrap_err(),
+            ProviderError::CredentialScope
+        );
+    }
+    #[test]
+    fn mismatched_enrollment_and_revocation_never_reach_transport() {
+        let (mut p, plan, credential) = fixture("https://api.example.test/v1", 1024, 256, 3);
+        let mut tx = Fake::reply(success("hello"));
+        let c = Cancellation::new();
+        // Even another policy instance with the same project and endpoint is a distinct grant.
+        let (_, _, wrong) = fixture("https://api.example.test/v1", 1024, 256, 3);
+        assert_eq!(
+            invoke_api(&mut p, &plan, 30, &wrong, &mut tx, &c).unwrap_err(),
+            before(ProviderError::CredentialScope)
+        );
+        let (_, _, wrong) = fixture("https://other.test/v1", 1024, 256, 3);
+        assert_eq!(
+            invoke_api(&mut p, &plan, 30, &wrong, &mut tx, &c).unwrap_err(),
             before(ProviderError::CredentialScope)
         );
         p.revoke_provider(Provider::Api).unwrap();
         assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
+            invoke_api(&mut p, &plan, 30, &credential, &mut tx, &c).unwrap_err(),
             before(ProviderError::PolicyDenied)
         );
         assert_eq!(tx.called, 0);
         assert!(p.cancel_unstarted(&plan).is_ok());
     }
     #[test]
+    fn same_version_same_size_other_catalog_and_stale_attempts_are_denied_before_reserving() {
+        let (mut p, plan, credential, c) = fixture_context(
+            "https://api.example.test/v1",
+            1024,
+            256,
+            3,
+            ApiAuthMode::Bearer,
+            "reviewed body",
+        );
+        let mut r = request_of(&plan);
+        let expected = plan.verified_context().unwrap().payload().to_owned();
+        p.cancel_unstarted(&plan).unwrap();
+        let before_calls = p.usage();
+        let mut metadata_only = ProjectPolicy::new("project-a", Limits::default()).unwrap();
+        metadata_only
+            .register_source(c.source_registration(&key()).unwrap().metadata().clone())
+            .unwrap();
+        assert_eq!(
+            metadata_only
+                .authorize_context_and_reserve(
+                    &r,
+                    Step::Work,
+                    2,
+                    prepared(&c, "task-a", "worker", Step::Work, 2)
+                )
+                .unwrap_err(),
+            PolicyError::ContextProvenance
+        );
+        for body in ["switched body", "reviewed body"] {
+            let other = catalog(body);
+            assert_eq!(
+                other.source_registration(&key()).unwrap().metadata(),
+                c.source_registration(&key()).unwrap().metadata()
+            );
+            assert_eq!(
+                p.authorize_context_and_reserve(
+                    &r,
+                    Step::Work,
+                    2,
+                    prepared(&other, "task-a", "worker", Step::Work, 2)
+                )
+                .unwrap_err(),
+                PolicyError::ContextProvenance
+            );
+        }
+        for (task, member, step, attempt) in [
+            ("task-a", "worker", Step::Work, 1),
+            ("task-a", "worker", Step::Review, 2),
+            ("other", "worker", Step::Work, 2),
+            ("task-a", "other", Step::Work, 2),
+        ] {
+            assert_eq!(
+                p.authorize_context_and_reserve(
+                    &r,
+                    Step::Work,
+                    2,
+                    prepared(&c, task, member, step, attempt)
+                )
+                .unwrap_err(),
+                PolicyError::AttemptMismatch
+            );
+        }
+        r.sources.push(key());
+        assert_eq!(
+            p.authorize_context_and_reserve(
+                &r,
+                Step::Work,
+                2,
+                prepared(&c, "task-a", "worker", Step::Work, 2)
+            )
+            .unwrap_err(),
+            PolicyError::SourceVersion
+        );
+        r.sources.pop();
+        assert_eq!(p.usage(), before_calls);
+        assert_eq!(p.reservations(), 0);
+        let unbound = p.authorize_and_reserve(&r).unwrap();
+        let mut tx = Fake::reply(success("ok"));
+        assert_eq!(
+            invoke_api(
+                &mut p,
+                &unbound,
+                30,
+                &credential,
+                &mut tx,
+                &Cancellation::new()
+            )
+            .unwrap_err(),
+            before(ProviderError::SourceMismatch)
+        );
+        assert_eq!(tx.called, 0);
+        p.cancel_unstarted(&unbound).unwrap();
+        let plan = p
+            .authorize_context_and_reserve(
+                &r,
+                Step::Work,
+                2,
+                prepared(&c, "task-a", "worker", Step::Work, 2),
+            )
+            .unwrap();
+        tx.expected_payload = Some(expected);
+        invoke_api(
+            &mut p,
+            &plan,
+            30,
+            &credential,
+            &mut tx,
+            &Cancellation::new(),
+        )
+        .unwrap();
+        assert_eq!(tx.called, 1);
+        p.settle(&plan, Some(1)).unwrap();
+        let usage = p.usage();
+        for replay in [1, 2] {
+            assert_eq!(
+                p.authorize_context_and_reserve(
+                    &r,
+                    Step::Work,
+                    replay,
+                    prepared(&c, "task-a", "worker", Step::Work, replay)
+                )
+                .unwrap_err(),
+                PolicyError::AttemptMismatch
+            );
+        }
+        assert_eq!(p.usage(), usage);
+    }
+    #[test]
+    fn newly_revoked_inherited_material_cannot_be_sent_via_an_old_context_access_grant() {
+        use crate::materials::{MaterialInput, parse};
+        let (mut p, old_plan, _, mut catalog) = fixture_context(
+            "https://api.example.test/v1",
+            2048,
+            256,
+            3,
+            ApiAuthMode::Bearer,
+            "approved goal",
+        );
+        p.cancel_unstarted(&old_plan).unwrap();
+        let mut r = request_of(&old_plan);
+        r.capabilities.insert(Capability::ReadSelectedSources);
+        p.set_member(MemberGrant {
+            id: r.member_id.clone(),
+            provider: Provider::Api,
+            model: r.model.clone(),
+            capabilities: r.capabilities.clone(),
+            max_sensitivity: Sensitivity::ProjectPrivate,
+        })
+        .unwrap();
+        let material = catalog
+            .register_material_record(
+                &parse(MaterialInput {
+                    project_id: "project-a",
+                    goal_id: "goal-a",
+                    file_id: "notes",
+                    revision: "v1",
+                    filename: "notes.txt",
+                    sensitivity: Sensitivity::ProjectPrivate,
+                    bytes: b"private task material",
+                })
+                .unwrap(),
+                1,
+                1,
+            )
+            .unwrap()
+            .key;
+        let output = SourceVersion {
+            id: "draft".into(),
+            version: "v1".into(),
+        };
+        let stale_access = ContextAccess {
+            project_id: r.project_id.clone(),
+            goal_id: r.goal_id.clone(),
+            member_id: r.member_id.clone(),
+            max_sensitivity: Sensitivity::ProjectPrivate,
+            allowed_materials: [material.clone()].into_iter().collect(),
+        };
+        let mut request = ContextRequest {
+            project_id: r.project_id.clone(),
+            goal_id: r.goal_id.clone(),
+            member_id: r.member_id.clone(),
+            step: Step::Work,
+            input: key(),
+            materials: vec![material.clone()],
+            upstream: vec![],
+        };
+        let base = catalog.build(&request, &stale_access).unwrap();
+        catalog
+            .register_derived(
+                output.clone(),
+                &base,
+                1,
+                "Summary",
+                "contains private task material",
+                Sensitivity::Public,
+            )
+            .unwrap();
+        for key in [&material, &output] {
+            p.register_catalog_source(catalog.source_registration(key).unwrap())
+                .unwrap();
+        }
+        r.sources.push(output.clone());
+        request.materials.clear();
+        request.upstream.push(output);
+        let mut grant = TaskGrant {
+            id: r.task_id.clone(),
+            goal_id: r.goal_id.clone(),
+            member_id: r.member_id.clone(),
+            capabilities: r.capabilities.clone(),
+            sources: r.sources.iter().cloned().collect(),
+            max_sensitivity: Sensitivity::ProjectPrivate,
+        };
+        grant.sources.insert(material.clone());
+        p.set_task(grant.clone()).unwrap();
+        let prepare = |attempt| {
+            catalog
+                .prepare_attempt(&request, &stale_access, &r.task_id, attempt)
+                .unwrap()
+        };
+        let submitted = prepare(2);
+        assert!(submitted.material_versions().contains(&material));
+        assert!(!submitted.source_versions().contains(&material));
+        let plan = p
+            .authorize_context_and_reserve(&r, Step::Work, 2, submitted)
+            .unwrap();
+        let credential =
+            ScopedCredential::bearer(p.api_credential_scope("worker").unwrap(), KEY.into())
+                .unwrap();
+        let old_draft = prepare(3);
+        grant.sources.remove(&material);
+        p.set_task(grant.clone()).unwrap();
+        let mut tx = Fake::reply(success("ok"));
+        assert_eq!(
+            invoke_api(
+                &mut p,
+                &plan,
+                30,
+                &credential,
+                &mut tx,
+                &Cancellation::new()
+            )
+            .unwrap_err(),
+            before(ProviderError::PolicyDenied)
+        );
+        p.cancel_unstarted(&plan).unwrap();
+        let unchanged = p.usage();
+        for stale in [old_draft, prepare(3)] {
+            assert_eq!(
+                p.authorize_context_and_reserve(&r, Step::Work, 3, stale)
+                    .unwrap_err(),
+                PolicyError::SourceVersion
+            );
+        }
+        assert_eq!(p.usage(), unchanged);
+        assert_eq!(tx.called, 0);
+        grant.sources.insert(material);
+        p.set_task(grant).unwrap();
+        let restored = p
+            .authorize_context_and_reserve(&r, Step::Work, 3, prepare(3))
+            .unwrap();
+        tx.expected_payload = Some(restored.verified_context().unwrap().payload().to_owned());
+        invoke_api(
+            &mut p,
+            &restored,
+            30,
+            &credential,
+            &mut tx,
+            &Cancellation::new(),
+        )
+        .unwrap();
+        assert_eq!(tx.called, 1);
+        p.settle(&restored, Some(1)).unwrap();
+    }
+    #[test]
     fn credential_input_and_serialized_bounds_fail_closed() {
         let (mut p, plan, credential) = fixture("https://api.example.test/v1", 1024, 256, 3);
-        let sources = [key()];
-        let mut i = input(&sources);
         let mut tx = Fake::reply(success("hello"));
         let c = Cancellation::new();
         for token in [
@@ -1101,48 +1472,43 @@ mod tests {
             "éééééééé",
         ] {
             assert_eq!(
-                ScopedCredential::bearer(
-                    "project-a",
-                    plan.endpoint().unwrap().clone(),
-                    token.into()
-                )
-                .unwrap_err(),
+                ScopedCredential::bearer(p.api_credential_scope("worker").unwrap(), token.into())
+                    .unwrap_err(),
                 ProviderError::InvalidCredential
             );
         }
-        i.user_context = KEY;
         assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
-            before(ProviderError::CredentialInPayload)
-        );
-        i.user_context = "abc";
-        i.max_output_tokens = 0;
-        assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
+            invoke_api(&mut p, &plan, 0, &credential, &mut tx, &c).unwrap_err(),
             before(ProviderError::InvalidTokenLimit)
         );
-        i.max_output_tokens = 30;
-        let oversized = "z".repeat(1024);
-        i.user_context = &oversized;
-        assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
-            before(ProviderError::InputTooLarge)
-        );
-        let escaped = "\\".repeat(600);
-        i.user_context = &escaped;
-        assert_eq!(
-            invoke_api(&mut p, &plan, &i, &credential, &mut tx, &c).unwrap_err(),
-            before(ProviderError::InputTooLarge)
-        );
-        i.user_context = "user";
+        let oversized = "z".repeat(800);
+        let escaped = "\\".repeat(244);
+        for (body, kind) in [
+            (KEY, ProviderError::CredentialInPayload),
+            (&oversized, ProviderError::InputTooLarge),
+            (&escaped, ProviderError::InputTooLarge),
+        ] {
+            let (mut p, plan, cred, _) = fixture_context(
+                "https://api.example.test/v1",
+                1024,
+                256,
+                3,
+                ApiAuthMode::Bearer,
+                body,
+            );
+            assert_eq!(
+                invoke_api(&mut p, &plan, 30, &cred, &mut tx, &c).unwrap_err(),
+                before(kind)
+            );
+            p.cancel_unstarted(&plan).unwrap();
+        }
         let matches_wire = ScopedCredential::bearer(
-            "project-a",
-            plan.endpoint().unwrap().clone(),
+            p.api_credential_scope("worker").unwrap(),
             "max_tokens".into(),
         )
         .unwrap();
         assert_eq!(
-            invoke_api(&mut p, &plan, &i, &matches_wire, &mut tx, &c).unwrap_err(),
+            invoke_api(&mut p, &plan, 30, &matches_wire, &mut tx, &c).unwrap_err(),
             before(ProviderError::CredentialInPayload)
         );
         assert_eq!(tx.called, 0);
@@ -1150,12 +1516,11 @@ mod tests {
     }
     fn failure_for(fake: Fake, expected: ProviderError) {
         let (mut p, plan, credential) = fixture("https://api.example.test/v1", 1024, 256, 3);
-        let sources = [key()];
         let mut tx = fake;
         let failure = invoke_api(
             &mut p,
             &plan,
-            &input(&sources),
+            30,
             &credential,
             &mut tx,
             &Cancellation::new(),
@@ -1271,12 +1636,11 @@ mod tests {
     #[test]
     fn cancellation_before_dispatch_or_during_transport_and_late_response_timeout() {
         let (mut p, plan, credential) = fixture("https://api.example.test/v1", 1024, 256, 3);
-        let sources = [key()];
         let mut tx = Fake::reply(success("hello"));
         let c = Cancellation::new();
         c.cancel();
         assert_eq!(
-            invoke_api(&mut p, &plan, &input(&sources), &credential, &mut tx, &c).unwrap_err(),
+            invoke_api(&mut p, &plan, 30, &credential, &mut tx, &c).unwrap_err(),
             before(ProviderError::Cancelled)
         );
         assert_eq!(tx.called, 0);
@@ -1291,7 +1655,7 @@ mod tests {
             invoke_api(
                 &mut p,
                 &plan,
-                &input(&sources),
+                30,
                 &credential,
                 &mut tx,
                 &Cancellation::new()

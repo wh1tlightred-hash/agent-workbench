@@ -1,6 +1,7 @@
 pub mod context;
 pub mod durable_runner;
 pub mod execution;
+pub mod host_lock;
 pub mod legacy;
 pub mod materials;
 pub mod memory;

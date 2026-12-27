@@ -3,8 +3,36 @@
 //! anything to a provider. The trusted host supplies a document identity and
 //! immutable snapshot revision (allocate a new revision whenever bytes change).
 use crate::policy::{Sensitivity, SourceVersion};
+use ring::digest::{self, SHA256};
 use std::fmt;
 
+/// Domain-separated length framing; hash is integrity, not permission.
+pub(crate) struct Fingerprint(digest::Context);
+impl Fingerprint {
+    pub(crate) fn new(domain: &[u8]) -> Self {
+        let mut hash = Self(digest::Context::new(&SHA256));
+        hash.field(domain);
+        hash
+    }
+    pub(crate) fn field(&mut self, bytes: &[u8]) {
+        self.0.update(&(bytes.len() as u64).to_be_bytes());
+        self.0.update(bytes);
+    }
+    pub(crate) fn text(&mut self, text: &str) {
+        self.field(text.as_bytes());
+    }
+    pub(crate) fn key(&mut self, key: &SourceVersion) {
+        self.text(&key.id);
+        self.text(&key.version);
+    }
+    pub(crate) fn finish(self) -> [u8; 32] {
+        self.0
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes")
+    }
+}
 pub const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_TEXT_UTF16_UNITS: usize = 500_000;
 pub const MAX_RECORDS: usize = 2_500;
@@ -69,17 +97,29 @@ impl LineEnding {
 /// explicitly select bounded source versions for the context catalogue.
 #[derive(Clone, Eq, PartialEq)]
 pub struct MaterialRecord {
-    pub source_id: String,
-    pub revision: String,
-    pub locator: Locator,
+    source_id: String,
+    revision: String,
+    locator: Locator,
     /// Literal raw text, including quotes and any formula-looking CSV cells.
-    pub raw: String,
-    pub ending: LineEnding,
+    raw: String,
+    ending: LineEnding,
     /// Decoded CSV fields, with quotes removed and escaped quotes unescaped.
     /// Nothing is evaluated or normalized; None for text/Markdown.
-    pub fields: Option<Vec<String>>,
+    fields: Option<Vec<String>>,
 }
 impl MaterialRecord {
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
+    pub fn locator(&self) -> &Locator {
+        &self.locator
+    }
+    pub fn ending(&self) -> LineEnding {
+        self.ending
+    }
+    pub fn fields(&self) -> Option<&[String]> {
+        self.fields.as_deref()
+    }
     pub fn source_version(&self) -> SourceVersion {
         SourceVersion {
             id: self.source_id.clone(),
@@ -110,15 +150,50 @@ impl fmt::Debug for MaterialRecord {
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct MaterialPreview {
-    pub project_id: String,
-    pub goal_id: String,
-    pub file_id: String,
-    pub revision: String,
-    pub filename: String,
-    pub format: MaterialFormat,
-    pub sensitivity: Sensitivity,
-    pub utf8_bom: bool,
-    pub records: Vec<MaterialRecord>,
+    project_id: String,
+    goal_id: String,
+    file_id: String,
+    namespace: String,
+    document_sha256: [u8; 32],
+    revision: String,
+    filename: String,
+    format: MaterialFormat,
+    sensitivity: Sensitivity,
+    utf8_bom: bool,
+    records: Vec<MaterialRecord>,
+}
+impl MaterialPreview {
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn goal_id(&self) -> &str {
+        &self.goal_id
+    }
+    pub fn file_id(&self) -> &str {
+        &self.file_id
+    }
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+    pub fn format(&self) -> MaterialFormat {
+        self.format
+    }
+    pub fn sensitivity(&self) -> Sensitivity {
+        self.sensitivity
+    }
+    pub fn utf8_bom(&self) -> bool {
+        self.utf8_bom
+    }
+    pub fn records(&self) -> &[MaterialRecord] {
+        &self.records
+    }
+    /// Full document including BOM and delimiters; not permission to send it.
+    pub fn document_sha256(&self) -> &[u8; 32] {
+        &self.document_sha256
+    }
 }
 impl fmt::Debug for MaterialPreview {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -268,10 +343,25 @@ pub fn parse(input: MaterialInput<'_>) -> Result<MaterialPreview> {
     if lines > MAX_PHYSICAL_LINES {
         return Err(MaterialError::Limit(LimitKind::PhysicalLines));
     }
+    // Scope logical IDs to project/goal/file; length framing removes delimiter ambiguity.
+    let mut namespace = Fingerprint::new(b"awb/material-file/v1");
+    for part in [input.project_id, input.goal_id, input.file_id] {
+        namespace.text(part);
+    }
+    use std::fmt::Write;
+    let mut namespace_hex = String::with_capacity(64);
+    for byte in namespace.finish() {
+        write!(namespace_hex, "{byte:02x}").expect("String write");
+    }
     let mut preview = MaterialPreview {
         project_id: input.project_id.into(),
         goal_id: input.goal_id.into(),
         file_id: input.file_id.into(),
+        namespace: namespace_hex,
+        document_sha256: digest::digest(&SHA256, input.bytes)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes"),
         revision: input.revision.into(),
         filename: input.filename.into(),
         format,
@@ -304,7 +394,10 @@ fn push_record(
     } else {
         "line"
     };
-    let source_id = format!("material:{}:{}:{}", preview.file_id, label, locator.record);
+    let source_id = format!(
+        "material:v1:{}:{}:{}",
+        preview.namespace, label, locator.record
+    );
     preview.records.push(MaterialRecord {
         source_id,
         revision: preview.revision.clone(),
@@ -594,6 +687,23 @@ mod tests {
         assert_ne!(p.records[0].source_version(), q.records[0].source_version());
         assert!(!format!("{p:?}").contains("foo.txt"));
         assert!(!format!("{:?}", p.records[0]).contains("doc42"));
+    }
+    #[test]
+    fn exact_scope_is_framed_and_bounded_even_with_ambiguous_punctuation() {
+        fn version(project: &str, goal: &str, file: &str) -> SourceVersion {
+            let mut job = input("same.txt", b"identical bytes");
+            job.project_id = project;
+            job.goal_id = goal;
+            job.file_id = file;
+            parse(job).unwrap().records()[0].source_version()
+        }
+        let key = version("project", "goal", "file");
+        assert_ne!(key, version("other", "goal", "file"));
+        assert_ne!(key, version("project", "other", "file"));
+        assert_ne!(version("a:b", "c", "d"), version("a", "b:c", "d"));
+        assert_ne!(version("a", "b:c", "d"), version("a", "b", "c:d"));
+        let max = "x".repeat(128);
+        assert!(version(&max, &max, &max).id.len() <= 100);
     }
     #[test]
     fn strict_errors_reject_invalid_input_without_partial_records() {

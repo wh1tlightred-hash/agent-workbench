@@ -222,3 +222,10 @@ h3 { font-size: 1rem; font-weight: 670; line-height: 1.5; }
   .editor-panel .fields.headings, .editor-panel .fields, .member-editor-list { grid-template-columns:minmax(0,1fr); }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+
+.execution-panel { margin-top: 1rem; padding: 1rem; border: 1px solid var(--line, #364252); border-radius: 12px; }
+.execution-heading, .execution-meta { display: flex; flex-wrap: wrap; gap:.8rem; align-items: center; }
+.execution-heading h3 { margin: 0; }
+.execution-meta { margin: .6rem 0; font-size: .86rem; }
+.execution-hint { font-size: .86rem; color: var(--muted, #8594a9); }
+.execution-job-actions { margin-top: .65rem; flex-wrap: wrap; }

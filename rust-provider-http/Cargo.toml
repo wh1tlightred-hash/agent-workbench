@@ -1,0 +1,18 @@
+[package]
+name = "agent-workbench-provider-http"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+agent-workbench = { path = "../rust-workbench" }
+# Direct pins; default features intentionally disabled to avoid platform TLS,
+# automatic proxies, compression, HTTP/2/3 retries and broad feature surfaces.
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-webpki-roots", "hickory-dns"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "time", "net", "macros"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+
+[dev-dependencies]
+serde_json = "1"
+rcgen = { version = "=0.13.2", default-features = false, features = ["ring", "crypto"] }

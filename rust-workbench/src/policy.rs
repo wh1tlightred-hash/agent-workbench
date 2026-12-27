@@ -7,6 +7,8 @@
 //! enforce its bounds and adapter profile, check/activate immediately before dispatch,
 //! cancel on revocation, and settle all outcomes (including timeouts and failures).
 //! Persist reservations before calling a real provider; a crash must not reset budget.
+use crate::context::{CatalogSource, VerifiedContext};
+use crate::scheduler::Step;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -92,6 +94,8 @@ pub enum PolicyError {
     UnknownSource,
     SourceScope,
     SourceVersion,
+    ContextProvenance,
+    AttemptMismatch,
     SourceDenied,
     SecretDenied,
     ProviderDenied,
@@ -304,10 +308,20 @@ impl Limits {
         Ok(())
     }
 }
+/// An API grant has exactly one owner-selected authentication mode. A missing
+/// vault entry is never permission to switch to anonymous.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ApiAuthMode {
+    Bearer,
+    Anonymous,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderGrant {
     pub provider: Provider,
     pub endpoint: Option<ApiEndpoint>,
+    /// Required for API, forbidden for providers without this HTTP credential contract.
+    pub api_auth: Option<ApiAuthMode>,
     pub max_sensitivity: Sensitivity,
     pub usage: UsageLimit,
 }
@@ -321,6 +335,7 @@ pub struct MemberGrant {
 }
 /// A task grant comes from a trusted coordinator after resolving approved member and
 /// material references, not arbitrary IDs supplied by a model's proposed plan.
+/// Catalog-bound grants must allow every inherited material version too, not merely directly rendered sources.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskGrant {
     pub id: String,
@@ -426,6 +441,59 @@ fn next_policy_instance() -> Result<u64> {
     }
 }
 
+/// Monotonic policy-issued generations, never caller-supplied. A policy instance
+/// is fresh even when the same project ID and grant configuration are reloaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ApiAuthStamp {
+    policy_instance: u64,
+    grant_generation: u64,
+    credential_revision: u64,
+    member_generation: u64,
+    mode: ApiAuthMode,
+}
+
+/// Exact, non-serializable key for the trusted host's scoped credential entry.
+/// Obtain this at enrollment/rotation, not by stamping an unversioned cached
+/// secret with whatever grant happens to be current at dispatch time.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApiCredentialScope {
+    stamp: ApiAuthStamp,
+    project_id: String,
+    member_id: String,
+    endpoint: ApiEndpoint,
+    model: String,
+}
+impl fmt::Debug for ApiCredentialScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiCredentialScope([REDACTED])")
+    }
+}
+impl ApiCredentialScope {
+    pub fn mode(&self) -> ApiAuthMode {
+        self.stamp.mode
+    }
+    pub fn project_id(&self) -> &str {
+        &self.project_id
+    }
+    pub fn member_id(&self) -> &str {
+        &self.member_id
+    }
+    pub fn endpoint(&self) -> &ApiEndpoint {
+        &self.endpoint
+    }
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+    pub(crate) fn permits(&self, plan: &ExecutionPlan) -> bool {
+        plan.api_auth == Some(self.stamp)
+            && plan.provider == Provider::Api
+            && plan.project_id == self.project_id
+            && plan.member_id == self.member_id
+            && plan.endpoint.as_ref() == Some(&self.endpoint)
+            && plan.model == self.model
+    }
+}
+
 /// Issued only after both project and per-provider ledgers reserve quota. Private
 /// identity fields prevent fabricating an authorization with a struct literal.
 #[derive(Debug)]
@@ -439,13 +507,19 @@ pub struct ExecutionPlan {
     member_id: String,
     provider: Provider,
     endpoint: Option<ApiEndpoint>,
+    api_auth: Option<ApiAuthStamp>,
     model: String,
     profile: AdapterProfile,
     capabilities: BTreeSet<Capability>,
     sources: Vec<SourceMetadata>,
+    verified_context: Option<Box<VerifiedContext>>,
     estimate: Estimate,
 }
 impl ExecutionPlan {
+    /// Only catalog-bound reservations carry a dispatchable payload.
+    pub fn verified_context(&self) -> Option<&VerifiedContext> {
+        self.verified_context.as_deref()
+    }
     pub fn ticket(&self) -> u64 {
         self.ticket
     }
@@ -506,10 +580,14 @@ pub struct ProjectPolicy {
     revision: u64,
     next_ticket: u64,
     limits: Limits,
-    provider_grants: BTreeMap<Provider, ProviderGrant>,
-    members: BTreeMap<String, MemberGrant>,
+    // The revision at issuance makes identical regrants distinct, even after removal.
+    provider_grants: BTreeMap<Provider, (u64, ProviderGrant)>,
+    api_credential_revision: u64,
+    members: BTreeMap<String, (u64, MemberGrant)>,
     tasks: BTreeMap<String, TaskGrant>,
     sources: BTreeMap<SourceVersion, SourceMetadata>,
+    catalog_sources: BTreeMap<SourceVersion, CatalogSource>,
+    attempt_watermarks: BTreeMap<(String, String), u32>,
     usage: Usage,
     provider_usage: BTreeMap<Provider, Usage>,
     reservations: BTreeMap<u64, Reservation>,
@@ -531,9 +609,12 @@ impl ProjectPolicy {
             next_ticket: 1,
             limits,
             provider_grants: BTreeMap::new(),
+            api_credential_revision: 0,
             members: BTreeMap::new(),
             tasks: BTreeMap::new(),
             sources: BTreeMap::new(),
+            catalog_sources: BTreeMap::new(),
+            attempt_watermarks: BTreeMap::new(),
             usage: Usage::default(),
             provider_usage: BTreeMap::new(),
             reservations: BTreeMap::new(),
@@ -557,13 +638,70 @@ impl ProjectPolicy {
     pub fn authorize_provider(&mut self, grant: ProviderGrant) -> Result<()> {
         if !grant.provider.is_external()
             || (grant.provider == Provider::Api) != grant.endpoint.is_some()
+            || (grant.provider == Provider::Api) != grant.api_auth.is_some()
             || grant.max_sensitivity == Sensitivity::Secret
         {
             return Err(PolicyError::InvalidConfiguration);
         }
         self.revise()?;
-        self.provider_grants.insert(grant.provider, grant);
+        if grant.provider == Provider::Api {
+            self.api_credential_revision = self.revision;
+        }
+        self.provider_grants
+            .insert(grant.provider, (self.revision, grant));
         Ok(())
+    }
+    /// Rotate the API vault binding without changing the endpoint or model.
+    /// Both outstanding API credentials and pre-rotation execution plans become
+    /// unusable; the host must enroll a new credential under the new exact scope.
+    pub fn rotate_api_credential(&mut self) -> Result<()> {
+        if !self.provider_grants.contains_key(&Provider::Api) {
+            return Err(PolicyError::ProviderDenied);
+        }
+        self.revise()?;
+        self.api_credential_revision = self.revision;
+        Ok(())
+    }
+    fn api_auth_stamp(
+        &self,
+        grant_generation: u64,
+        member_generation: u64,
+        mode: ApiAuthMode,
+    ) -> ApiAuthStamp {
+        ApiAuthStamp {
+            policy_instance: self.instance,
+            grant_generation,
+            credential_revision: self.api_credential_revision,
+            member_generation,
+            mode,
+        }
+    }
+    /// Provision a vault entry against this exact approved provider/member
+    /// generation. Never fall back to a project/URL-only lookup. This operation
+    /// neither reserves a task nor authorizes or performs any transmission.
+    pub fn api_credential_scope(&self, member_id: &str) -> Result<ApiCredentialScope> {
+        let (grant_generation, grant) = self
+            .provider_grants
+            .get(&Provider::Api)
+            .ok_or(PolicyError::ProviderDenied)?;
+        let (member_generation, member) = self
+            .members
+            .get(member_id)
+            .ok_or(PolicyError::UnknownMember)?;
+        if member.provider != Provider::Api {
+            return Err(PolicyError::ProviderDenied);
+        }
+        let mode = grant.api_auth.ok_or(PolicyError::InvalidConfiguration)?;
+        Ok(ApiCredentialScope {
+            stamp: self.api_auth_stamp(*grant_generation, *member_generation, mode),
+            project_id: self.id.clone(),
+            member_id: member.id.clone(),
+            endpoint: grant
+                .endpoint
+                .clone()
+                .ok_or(PolicyError::InvalidConfiguration)?,
+            model: member.model.clone(),
+        })
     }
     /// Revocation/endpoint change invalidates all old plans immediately. Running calls
     /// must be cancelled by the executor. Usage remains, even if the provider is regranted.
@@ -581,12 +719,32 @@ impl ProjectPolicy {
             return Err(PolicyError::InvalidConfiguration);
         }
         self.revise()?;
-        self.members.insert(grant.id.clone(), grant);
+        self.members
+            .insert(grant.id.clone(), (self.revision, grant));
         Ok(())
     }
     pub fn remove_member(&mut self, id: &str) -> Result<()> {
         self.revise()?;
         self.members.remove(id);
+        Ok(())
+    }
+    /// Register an opaque catalog snapshot and provenance, never raw metadata.
+    pub fn register_catalog_source(&mut self, source: CatalogSource) -> Result<()> {
+        if source.project_id() != self.id {
+            return Err(PolicyError::WrongProject);
+        }
+        let meta = source.metadata();
+        if meta.derived_from.iter().any(|key| {
+            !self
+                .catalog_sources
+                .get(key)
+                .is_some_and(|p| source.same_issuer(p))
+        }) {
+            return Err(PolicyError::ContextProvenance);
+        }
+        let key = meta.key.clone();
+        self.register_source(meta.clone())?;
+        self.catalog_sources.insert(key, source);
         Ok(())
     }
     /// Source registration is append-only by version. Taint is computed transitively
@@ -665,13 +823,67 @@ impl ProjectPolicy {
         self.cost_unknown
     }
 
+    /// The trusted scheduler independently provides the current step and attempt.
+    /// The same goal/task attempt cannot be reserved a second time in this policy,
+    /// including after cancellation or settlement. Persist that fact before I/O.
+    pub fn authorize_context_and_reserve(
+        &mut self,
+        r: &ExecutionRequest,
+        expected_step: Step,
+        expected_attempt: u32,
+        context: VerifiedContext,
+    ) -> Result<ExecutionPlan> {
+        if context.project_id() != self.id || context.project_id() != r.project_id {
+            return Err(PolicyError::WrongProject);
+        }
+        if context.goal_id() != r.goal_id
+            || context.task_id() != r.task_id
+            || context.member_id() != r.member_id
+            || context.step() != expected_step
+            || context.attempt() != expected_attempt
+        {
+            return Err(PolicyError::AttemptMismatch);
+        }
+        if context.source_versions() != r.sources {
+            return Err(PolicyError::SourceVersion);
+        }
+        if context.source_versions().iter().any(|key| {
+            !self
+                .catalog_sources
+                .get(key)
+                .is_some_and(|s| context.matches_registration(s))
+        }) {
+            return Err(PolicyError::ContextProvenance);
+        }
+        // A stale ContextAccess cannot launder revoked material via an already-derived output.
+        let task = self.tasks.get(&r.task_id).ok_or(PolicyError::UnknownTask)?;
+        if !context.material_versions().is_subset(&task.sources) {
+            return Err(PolicyError::SourceVersion);
+        }
+        if context.payload().len() as u64 > r.estimate.input_bytes {
+            return Err(PolicyError::InvalidEstimate);
+        }
+        let task_key = (r.goal_id.clone(), r.task_id.clone());
+        if self
+            .attempt_watermarks
+            .get(&task_key)
+            .is_some_and(|last| expected_attempt <= *last)
+        {
+            return Err(PolicyError::AttemptMismatch);
+        }
+        let sealed = Box::new(context);
+        let mut plan = self.authorize_and_reserve(r)?;
+        self.attempt_watermarks.insert(task_key, expected_attempt);
+        plan.verified_context = Some(sealed);
+        Ok(plan)
+    }
     /// This is the single authorize-and-reserve gate. It performs no process, disk,
     /// credential, shell, network, or API operations. Any rejection is side-effect free.
     pub fn authorize_and_reserve(&mut self, r: &ExecutionRequest) -> Result<ExecutionPlan> {
         if r.project_id != self.id {
             return Err(PolicyError::WrongProject);
         }
-        let member = self
+        let (member_generation, member) = self
             .members
             .get(&r.member_id)
             .ok_or(PolicyError::UnknownMember)?;
@@ -695,15 +907,18 @@ impl ProjectPolicy {
         {
             return Err(PolicyError::CapabilityDenied);
         }
-        let (provider_sensitivity, provider_limit) = if r.provider.is_external() {
-            let grant = self
+        let (provider_sensitivity, provider_limit, api_auth) = if r.provider.is_external() {
+            let (grant_generation, grant) = self
                 .provider_grants
                 .get(&r.provider)
                 .ok_or(PolicyError::ProviderDenied)?;
             if grant.endpoint != r.endpoint {
                 return Err(PolicyError::EndpointChanged);
             }
-            (grant.max_sensitivity, grant.usage)
+            let auth = grant
+                .api_auth
+                .map(|mode| self.api_auth_stamp(*grant_generation, *member_generation, mode));
+            (grant.max_sensitivity, grant.usage, auth)
         } else {
             if r.endpoint.is_some() {
                 return Err(PolicyError::EndpointChanged);
@@ -714,6 +929,7 @@ impl ProjectPolicy {
                     calls: self.limits.usage.calls,
                     cost_micros: 0,
                 },
+                None,
             )
         };
         if self.cost_unknown && r.provider.is_external() {
@@ -826,10 +1042,12 @@ impl ProjectPolicy {
             member_id: r.member_id.clone(),
             provider: r.provider,
             endpoint: r.endpoint.clone(),
+            api_auth,
             model: r.model.clone(),
             profile: r.provider.profile(),
             capabilities: r.capabilities.clone(),
             sources,
+            verified_context: None,
             estimate: e,
         })
     }
@@ -950,6 +1168,7 @@ mod tests {
         ProviderGrant {
             provider,
             endpoint,
+            api_auth: (provider == Provider::Api).then_some(ApiAuthMode::Bearer),
             max_sensitivity,
             usage: UsageLimit {
                 calls,
@@ -1057,6 +1276,120 @@ mod tests {
         let mut q = r.clone();
         q.task_id = id.into();
         q
+    }
+    #[test]
+    fn api_grant_requires_explicit_auth_and_non_api_forbids_it() {
+        let (mut p, r) = build(Provider::Api, limits(50, 1000, 2));
+        assert_eq!(
+            p.rotate_api_credential().unwrap_err(),
+            PolicyError::ProviderDenied
+        );
+        let mut api = grant(
+            Provider::Api,
+            r.endpoint.clone(),
+            Sensitivity::Public,
+            50,
+            1000,
+        );
+        api.api_auth = None;
+        assert_eq!(
+            p.authorize_provider(api).unwrap_err(),
+            PolicyError::InvalidConfiguration
+        );
+        let mut claude = grant(Provider::Claude, None, Sensitivity::Public, 50, 1000);
+        claude.api_auth = Some(ApiAuthMode::Anonymous);
+        assert_eq!(
+            p.authorize_provider(claude).unwrap_err(),
+            PolicyError::InvalidConfiguration
+        );
+        assert_eq!(
+            p.api_credential_scope("m1").unwrap_err(),
+            PolicyError::ProviderDenied
+        );
+    }
+    #[test]
+    fn cached_scope_is_invalid_after_rotation_endpoint_or_auth_mode_changes() {
+        let (mut p, r) = build(Provider::Api, limits(50, 1000, 2));
+        authorize(&mut p, &r, 50, 1000);
+        let old = p.api_credential_scope("m1").unwrap();
+        let old_plan = p.authorize_and_reserve(&r).unwrap();
+        assert!(old.permits(&old_plan));
+        p.rotate_api_credential().unwrap();
+        assert_eq!(p.check_live(&old_plan).unwrap_err(), PolicyError::StalePlan);
+        p.cancel_unstarted(&old_plan).unwrap();
+        let rotated = p.api_credential_scope("m1").unwrap();
+        assert_eq!(old.stamp.grant_generation, rotated.stamp.grant_generation);
+        assert_ne!(
+            old.stamp.credential_revision,
+            rotated.stamp.credential_revision
+        );
+        let plan = p.authorize_and_reserve(&r).unwrap();
+        assert!(!old.permits(&plan));
+        assert!(rotated.permits(&plan));
+        p.cancel_unstarted(&plan).unwrap();
+        let mut moved = r.clone();
+        moved.endpoint = Some(endpoint("https://other.example.test/v1"));
+        authorize(&mut p, &moved, 50, 1000);
+        let moved_plan = p.authorize_and_reserve(&moved).unwrap();
+        assert!(!rotated.permits(&moved_plan));
+        p.cancel_unstarted(&moved_plan).unwrap();
+        let mut api = grant(
+            Provider::Api,
+            r.endpoint.clone(),
+            Sensitivity::Restricted,
+            50,
+            1000,
+        );
+        api.api_auth = Some(ApiAuthMode::Anonymous);
+        p.authorize_provider(api).unwrap();
+        let anon = p.api_credential_scope("m1").unwrap();
+        let anon_plan = p.authorize_and_reserve(&r).unwrap();
+        assert_eq!(anon.mode(), ApiAuthMode::Anonymous);
+        assert!(
+            !old.permits(&anon_plan) && !rotated.permits(&anon_plan) && anon.permits(&anon_plan)
+        );
+        p.cancel_unstarted(&anon_plan).unwrap();
+        authorize(&mut p, &r, 50, 1000);
+        let bearer_again = p.authorize_and_reserve(&r).unwrap();
+        assert!(!anon.permits(&bearer_again) && !rotated.permits(&bearer_again));
+    }
+    #[test]
+    fn cached_scope_binds_member_model_including_edit_away_and_back() {
+        let (mut p, r) = build(Provider::Api, limits(50, 1000, 2));
+        authorize(&mut p, &r, 50, 1000);
+        let old = p.api_credential_scope("m1").unwrap();
+        assert_eq!(old.member_id(), "m1");
+        assert_eq!(old.project_id(), r.project_id);
+        assert_eq!(old.model(), r.model);
+        assert_eq!(Some(old.endpoint()), r.endpoint.as_ref());
+        let member = |id: &str, model: &str| MemberGrant {
+            id: id.into(),
+            provider: Provider::Api,
+            model: model.into(),
+            capabilities: caps(),
+            max_sensitivity: Sensitivity::Restricted,
+        };
+        p.set_member(member("m2", &r.model)).unwrap();
+        let other = p.api_credential_scope("m2").unwrap();
+        let plan = p.authorize_and_reserve(&r).unwrap();
+        assert!(old.permits(&plan) && !other.permits(&plan));
+        p.cancel_unstarted(&plan).unwrap();
+        let mut edited_request = r.clone();
+        edited_request.model = "alternate".into();
+        p.set_member(member("m1", &edited_request.model)).unwrap();
+        let edited = p.api_credential_scope("m1").unwrap();
+        let edited_plan = p.authorize_and_reserve(&edited_request).unwrap();
+        assert!(!old.permits(&edited_plan) && edited.permits(&edited_plan));
+        p.cancel_unstarted(&edited_plan).unwrap();
+        p.remove_member("m1").unwrap();
+        assert_eq!(
+            p.api_credential_scope("m1").unwrap_err(),
+            PolicyError::UnknownMember
+        );
+        p.set_member(member("m1", &r.model)).unwrap();
+        let restored = p.authorize_and_reserve(&r).unwrap();
+        assert!(!old.permits(&restored) && !edited.permits(&restored));
+        assert!(p.api_credential_scope("m1").unwrap().permits(&restored));
     }
     #[test]
     fn provider_is_explicit_and_scoped() {

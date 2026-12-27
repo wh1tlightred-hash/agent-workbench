@@ -1,6 +1,6 @@
 [package]
 name = "agent-workbench"
-version = "0.4.0-alpha.4"
+version = "0.4.0-alpha.5"
 edition = "2024"
 rust-version = "1.85"
 description = "Agent Workbench Rust migration preview"
@@ -10,6 +10,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tiny_http = "0.12"
+getrandom = "=0.4.4"
+ring = "=0.17.14"
+fs2 = "=0.4.3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [profile.release]
 lto = "thin"

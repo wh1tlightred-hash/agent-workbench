@@ -18,7 +18,7 @@
     blocked: ["阻塞", "pending"], ready: ["待执行", "neutral"], waiting: ["等待", "pending"],
     waiting_approval: ["等待审批", "pending"], awaiting_approval: ["等待审批", "pending"],
     approved: ["已批准", "done"], denied: ["已拒绝", "failed"], rejected: ["已拒绝", "failed"],
-    todo: ["待开始", "neutral"], active: ["进行中", "running"]
+    todo: ["待开始", "neutral"], active: ["进行中", "running"], paused: ["已暂停", "pending"]
   };
   const stateLabel = value => {
     const key = String(value).toLowerCase();
@@ -32,7 +32,7 @@
   const list = rows => Array.isArray(rows) ? rows : [];
   let snapshot = null, selected = null, busy = false, connected = false, writing = false;
   let lastRendered = "", timer = null;
-  let connectionFailed = false;
+  let connectionFailed = false, instanceInvalidated = false;
   let teamDraft = null, teamBase = null, teamBaseVersion = null, milestoneDraft = null;
   const STEPS = { plan: "计划", work: "执行", review: "复核", summary: "汇总", chat: "问答", revision: "修订" };
   const openJobs = new Set();
@@ -46,25 +46,151 @@
     "/api/demo/run": "run_demo",
     "/api/approvals": "decide_approval",
     "/api/team": "configure_team",
-    "/api/milestones": "edit_milestone"
+    "/api/milestones": "edit_milestone",
+    "/api/execution": "execution_command"
   });
   const native = window.__TAURI__ !== undefined ||
     window.location?.protocol === "tauri:" || window.location?.hostname === "tauri.localhost";
-  function serviceError(status, message) {
+  // Durable request identity only; private task content stays in memory.
+  const CLIENT_KEY="awb-request-client-v1";
+  const RECEIPT_ROUTES=Object.freeze({"/api/goals":"goal_create","/api/demo/run":"demo_run",
+    "/api/approvals":"approval","/api/team":"team_configure","/api/milestones":"milestone_edit","/api/execution":"execution_command"});
+  async function payloadDigest(value){
+    const canonical=item=>Array.isArray(item)?item.map(canonical):
+      item&&typeof item==="object"?Object.fromEntries(Object.keys(item).sort().map(k=>[k,canonical(item[k])])):item;
+    const digest=new Uint8Array(await window.crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify(canonical(value)))));
+    return Array.from(digest,b=>b.toString(16).padStart(2,"0")).join("");
+  }
+  let client=null,pendingPayload=null,pendingSuccess=null,clientStorageError=false;
+  let clientReady=false, clientLease=null, copiedPending=false, recoveryOnly=false, pageClosed=false;
+  const clientStorage=()=>native?window.localStorage:window.sessionStorage;
+  function randomClientId(){
+    const bytes=new Uint8Array(16);window.crypto.getRandomValues(bytes);
+    return Array.from(bytes,b=>b.toString(16).padStart(2,"0")).join("");
+  }
+  // Every new document gets a fresh identity for NEW mutations. A browser
+  // can copy sessionStorage and delay startup until its original closes;
+  // therefore even a currently unowned clean identity is never inherited.
+  // Web Locks are needed only to fence recovery of a persisted pending ID:
+  // an old owner may still have the exact request in RAM.
+  async function acquireIdentity(id){
+    if(native)return {id,release:()=>{}};
+    if(!navigator.locks||typeof navigator.locks.request!=="function")
+      throw uncertain("此浏览器不支持安全的标签页身份隔离。请使用支持 Web Locks 的浏览器，写入已阻止。");
+    const controller=new AbortController();
+    return new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>controller.abort(),1000);
+      navigator.locks.request("awb-request-owner:"+id,{signal:controller.signal},lock=>{
+        clearTimeout(timer);
+        if(!lock){resolve(null);return;}
+        if(pageClosed){resolve(null);return;}
+        return new Promise(release=>resolve({id,release}));
+      }).catch(error=>{
+        clearTimeout(timer);
+        if(error?.name==="AbortError")resolve(null);
+        else reject(error);
+      });
+    });
+  }
+  function useLease(lease){
+    if(clientLease)clientLease.release();
+    clientLease=lease;
+  }
+  function saveClient(next){
+    if(!clientLease||clientLease.id!==next.id||pageClosed)throw uncertain("本标签页已失去请求身份，保留待确认记录并停止写入。");
+    try{clientStorage().setItem(CLIENT_KEY,JSON.stringify(next));client=next;}
+    catch(_){clientStorageError=true;throw uncertain("无法可靠保存请求编号，已停止写入。");}
+  }
+  async function newIdentity(){
+    const id=randomClientId(),lease=await acquireIdentity(id);
+    if(!lease)throw uncertain("无法取得独立的请求身份，写入已阻止。");
+    useLease(lease);
+    saveClient({id,next:1,pending:null});
+    pendingPayload=null;pendingSuccess=null;copiedPending=false;recoveryOnly=false;clientReady=true;
+  }
+  async function initClient(){
+    try{
+      const raw=clientStorage().getItem(CLIENT_KEY);
+      if(raw===null){await newIdentity();return;}
+      const v=JSON.parse(raw);
+      if(!v||!/^[0-9a-f]{32}$/.test(v.id)||!Number.isSafeInteger(v.next)||v.next<1||
+        (v.pending!==null&&(!v.pending||v.pending.seq!==v.next||!Object.hasOwn(RECEIPT_ROUTES,v.pending.path)||
+          !/^[0-9a-f]{32}$/.test(v.pending.instance)||!/^[0-9a-f]{64}$/.test(v.pending.digest)||
+          (v.pending.collision!==undefined&&v.pending.collision!==true))))throw new Error("invalid request state");
+      if(v.pending===null){await newIdentity();return;}
+      // An inherited pending identity is recovery-only forever in this
+      // document, regardless of whether its original owner still lives.
+      // No raw request survives navigation. Never use this identity for a
+      // freshly clicked mutation, even after verifying its old receipt.
+      recoveryOnly=true;client=v;
+      const lease=await acquireIdentity(v.id);
+      if(lease){useLease(lease);clientReady=true;return;}
+      copiedPending=true;
+    }catch(_){clientStorageError=true;}
+  }
+  const clientInit=initClient();
+  function blockedWrite(){return !clientReady||clientStorageError||copiedPending||recoveryOnly||!!client?.pending||pageClosed;}
+  async function beginRequest(path,payload){
+    if(!clientReady||clientStorageError||!clientLease||!client||recoveryOnly||client.next>=Number.MAX_SAFE_INTEGER||pageClosed)
+      throw uncertain("本地请求编号不可用，写入已阻止。");
+    if(client.pending)throw uncertain("上次请求尚未确认，请刷新核对回执。");
+    // Local preflight before saving a pending ID: the actual host still
+    // enforces its own byte bound for untrusted or external callers.
+    const limit=path==="/api/team"?1536*1024:32*1024;
+    if(new TextEncoder().encode(JSON.stringify(payload)).length>limit)
+      throw serviceError(413,"请求内容超过本地大小上限。",true);
+    const pending={seq:client.next,path,instance:snapshot.workspace_instance,digest:await payloadDigest(payload)};
+    saveClient({...client,pending});pendingPayload=payload;return pending;
+  }
+  function clearUncommitted(){
+    // Consume the local ID even though a definite business rejection did not
+    // consume it in the server ledger. Any new click gets a new sequence;
+    // never automatically re-send or silently repurpose an old request.
+    saveClient({id:client.id,next:client.pending.seq+1,pending:null});
+    pendingPayload=null;pendingSuccess=null;
+  }
+  async function abandonPending(message){
+    if(!window.confirm(message))return false;
+    await newIdentity();
+    notify("已放弃旧待确认请求并取得独立身份，没有重新执行它。");
+    return true;
+  }
+  function verifyReceipt(r){
+    if(!client?.pending||!r||r.client_id!==client.id||r.request_seq!==client.pending.seq||typeof r.replayed!=="boolean"||
+      (client.pending.path==="/api/goals"?(!Number.isSafeInteger(r.created_goal_id)||r.created_goal_id<1):r.created_goal_id!==null))
+      throw uncertain("无法确认本地请求回执，已阻止继续写入。");
+  }
+  async function acceptReceipt(r,data){
+    verifyReceipt(r);
+    if(client.pending.collision)throw uncertain("请求身份存在旧回执冲突，请人工核对后放弃旧请求。");
+    if(r.created_goal_id!==null&&!data.goals.some(g=>g.id===r.created_goal_id))throw uncertain("提交回执中的目标尚未出现在当前状态，请继续刷新核对。");
+    if(recoveryOnly){await newIdentity();return;}
+    saveClient({id:client.id,next:client.pending.seq+1,pending:null});pendingPayload=null;pendingSuccess=null;
+  }
+  function markUnexpectedReplay(receipt){
+    verifyReceipt(receipt);
+    if(receipt.replayed){
+      saveClient({...client,pending:{...client.pending,collision:true}});
+      pendingPayload=null;pendingSuccess=null;
+      throw uncertain("首次提交收到旧回执，不能认定本次新操作成功。请人工核对后刷新。");
+    }
+  }
+  function serviceError(status, message, definitiveRejection=false) {
     const err = new Error(message);
     err.status = status;
+    err.definitiveRejection=definitiveRejection===true;
     return err;
   }
   function resultError(value) {
     return value && typeof value.error === "string" && Number.isInteger(value.status) &&
-      value.status >= 400 && value.status <= 599 ? serviceError(value.status, value.error) : null;
+      value.status >= 400 && value.status <= 599 ? serviceError(value.status,value.error,value.definitive_rejection) : null;
   }
-  async function nativeRequest(path, payload) {
+  async function nativeRequest(path, payload, token) {
     const core = window.__TAURI__?.core;
     if (!core || typeof core.invoke !== "function") throw uncertain("原生 IPC 接口未就绪，请重新打开桌面工作台。");
     let handle;
     try {
-      const args = path === "/api/state" ? {} : { payload: JSON.stringify(payload) };
+      const args = path === "/api/state" ? {} : { payload: JSON.stringify(payload),workspaceInstance:snapshot.workspace_instance,clientId:client.id,requestSeq:token.seq };
       // The Rust host validates each fixed command and its strictly typed JSON.
       const response = await Promise.race([
         Promise.resolve().then(() => core.invoke(COMMANDS[path], args)),
@@ -85,7 +211,7 @@
       if (handle !== undefined) clearTimeout(handle);
     }
   }
-  async function httpRequest(path, payload) {
+  async function httpRequest(path, payload, token) {
     // Browser preview talks only to the same-origin local Rust HTTP server.
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 15000);
@@ -93,7 +219,10 @@
       const options = { headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal, credentials: "same-origin" };
       if (payload !== undefined) {
         options.method = "POST";
-        options.headers["Content-Type"] = "application/json";
+        options.headers["Content-Type"]="application/json";
+        options.headers["X-Workbench-Instance"]=snapshot.workspace_instance;
+        options.headers["X-Workbench-Client"]=client.id;
+        options.headers["X-Workbench-Request-Seq"]=String(token.seq);
         options.body = JSON.stringify(payload);
       }
       const response = await fetch(path, options);
@@ -101,7 +230,7 @@
       try { data = await response.json(); }
       catch (_) { throw uncertain("服务返回了无法读取的响应（HTTP " + response.status + "）。"); }
       if (!response.ok || (data && typeof data.error === "string" && !Array.isArray(data.goals))) {
-        throw serviceError(response.status, data && typeof data.error === "string" ? data.error : "请求失败（HTTP " + response.status + "）。");
+        throw serviceError(response.status,data && typeof data.error === "string" ? data.error : "请求失败（HTTP "+response.status+"）。", data?.definitive_rejection);
       }
       return data;
     } catch (err) {
@@ -110,19 +239,99 @@
       throw err;
     } finally { clearTimeout(timeout); }
   }
-  async function request(path, payload) {
-    if (!Object.prototype.hasOwnProperty.call(COMMANDS, path)) throw new Error("不支持的本地操作。");
-    const readOnly = path === "/api/state";
-    if (readOnly ? payload !== undefined : !payload || typeof payload !== "object" || Array.isArray(payload)) {
-      throw new Error("本地操作参数不正确。");
+  async function request(path,payload,explicitRetry=false,onSuccess=null){
+    if(!Object.hasOwn(COMMANDS,path))throw new Error("不支持的本地操作。");
+    const readOnly=path==="/api/state";
+    if(readOnly?payload!==undefined:!payload||typeof payload!=="object"||Array.isArray(payload))throw new Error("本地操作参数不正确。");
+    if(!readOnly&&(!snapshot||!connected||instanceInvalidated||!clientReady||recoveryOnly||pageClosed))throw uncertain("当前工作区未重新确认，写入已阻止。");
+    let token;
+    if(!readOnly){
+      if(path==="/api/goals"&&!explicitRetry)payload={...payload,expected_team_version:snapshot.team_version};
+      token=explicitRetry?client?.pending:await beginRequest(path,payload);
+      if(!token||token.path!==path||token.instance!==snapshot.workspace_instance||(explicitRetry&&payload!==pendingPayload))
+        throw uncertain("只能重新提交当前工作区内原封不动的待确认操作。");
+      if(!explicitRetry)pendingSuccess=onSuccess;
     }
-    const data = await (native ? nativeRequest(path, payload) : httpRequest(path, payload));
-    try { return validate(data); }
-    catch (err) { throw uncertain(err.message); }
+    let data;
+    try{data=await(native?nativeRequest(path,payload,token):httpRequest(path,payload,token));}
+    catch(err){
+      if(!readOnly&&token&&err.definitiveRejection===true)clearUncommitted();
+      throw err;
+    }
+    let validated;
+    try{validated=validate(data);}catch(err){throw uncertain(err.message);}
+    if(snapshot&&snapshot.workspace_instance!==validated.workspace_instance){
+      instanceInvalidated=true;setConnection(false);
+      throw uncertain("工作区已重启或切换。请先保存草稿内容，再重新加载此页面核对新工作区。写入已阻止。");
+    }
+    if(!readOnly){
+      if(!explicitRetry)markUnexpectedReplay(validated.mutation_receipt);
+      await acceptReceipt(validated.mutation_receipt,validated);
+    }
+    return validated;
+  }
+  async function receiptLookup(){
+    if(!snapshot||!client?.pending)throw uncertain("没有待确认请求。");
+    const args={workspaceInstance:snapshot.workspace_instance,clientId:client.id,requestSeq:client.pending.seq};
+    const controller=new AbortController();let timeout,data;
+    try{
+      const lookup=async()=>{
+        if(native){
+          const core=window.__TAURI__?.core;
+          if(!core||typeof core.invoke!=="function")throw uncertain("原生回执接口未就绪。");
+          const result=await core.invoke("mutation_receipt",args),expected=resultError(result);
+          if(expected)throw expected;return result;
+        }
+        const path="/api/mutation-receipt?client_id="+encodeURIComponent(client.id)+"&request_seq="+client.pending.seq;
+        const response=await fetch(path,{headers:{Accept:"application/json","X-Workbench-Instance":snapshot.workspace_instance},
+          cache:"no-store",credentials:"same-origin",signal:controller.signal});
+        const result=await response.json();
+        if(!response.ok)throw serviceError(response.status,result?.error||"查询回执失败。",result?.definitive_rejection);return result;
+      };
+      data=await Promise.race([lookup(),new Promise((_,reject)=>{timeout=setTimeout(()=>{controller.abort();reject(uncertain("查询回执超时，请刷新核对。"));},15000);})]);
+    }catch(v){throw resultError(v)||(v instanceof Error?v:uncertain("无法查询待确认请求的回执。"));}
+    finally{if(timeout!==undefined)clearTimeout(timeout);}
+    if(!data||!["applied","unknown","expired"].includes(data.status))throw uncertain("回执查询格式不正确。");
+    return data;
+  }
+  async function reconcilePending(silent){
+    if(copiedPending){
+      if(!silent&&await abandonPending("另一个标签页仍持有这个未确认请求。请先在原标签页核对，不会从此页重发。确认将此页改为独立客户端？"))return true;
+      notify("另一个标签页持有待确认请求。本页仅供查看；点击刷新可在核对后取得独立身份。",true);return true;
+    }
+    if(!client?.pending)return false;
+    const r=await receiptLookup();
+    if(client.pending.collision){
+      if(!silent&&await abandonPending("首次提交意外收到旧回执。请先核对工作区，不能将旧成果视为新操作。确认放弃这个冲突请求并取得新的身份？"))return true;
+      notify("旧回执身份冲突，不能自动认定成功。请核对后点击刷新。",true);return true;
+    }
+    if(r.status==="applied"){
+      if(r.route!==RECEIPT_ROUTES[client.pending.path]||r.request_sha256!==client.pending.digest){
+        if(!silent&&await abandonPending("回执与原请求内容不符。请先核对工作区。确认放弃此冲突请求并取得独立客户端编号？"))return true;
+        notify("回执与原请求内容不符。不会自动重试；请核对后点击刷新。",true);return true;
+      }
+      verifyReceipt(r.receipt);const completed=pendingSuccess;
+      const data=await request("/api/state"),goalId=r.receipt.created_goal_id;
+      await acceptReceipt(r.receipt,data);
+      const preferred=completed?completed({...data,mutation_receipt:r.receipt}):goalId;
+      accept(data,preferred??selected);notify("上次请求已提交；回执已核对，没有重复执行。");return true;
+    }
+    if(!silent&&r.status==="unknown"&&!recoveryOnly&&pendingPayload&&client.pending.instance===snapshot.workspace_instance){
+      if(window.confirm("还未查到提交回执。是否使用相同请求编号和原参数重试？不会重复执行已提交操作。")){
+        const completed=pendingSuccess,data=await request(client.pending.path,pendingPayload,true);
+        accept(data,(completed?completed(data):data.mutation_receipt?.created_goal_id)??selected);
+        notify("同一请求回执已确认。");return true;
+      }
+    }
+    if(!silent&&await abandonPending("无法完整核验旧请求，或你未选择原号重试。请先核对本工作区是否已有对应成果。确认放弃旧请求并创建新客户端编号？"))return true;
+    notify(r.status==="expired"?"旧回执已超出保留窗口，不会重新执行。请手动核对。":"尚未确认上次请求；其他写入暂时停止，点击刷新核对回执。",true);
+    return true;
   }
 
   function validate(data) {
-    if (!data || !["goals", "team", "events", "approvals"].every(k => Array.isArray(data[k]))) {
+    if(!data||typeof data.workspace_instance!=="string"||!/^[0-9a-f]{32}$/.test(data.workspace_instance)||
+      !Number.isInteger(data.team_version)||data.team_version<0||data.team_version>0xffffffff||
+      !["goals","team","events","approvals"].every(k=>Array.isArray(data[k]))){
       throw new Error("本地服务返回的状态格式不兼容。");
     }
     const validId = x => typeof x === "number" && Number.isFinite(x) || typeof x === "string" && x !== "";
@@ -134,6 +343,14 @@
         if (!j || !validId(j.id) || typeof j.title !== "string" || !Array.isArray(j.depends) || !j.depends.every(validId)) {
           throw new Error("任务依赖格式不兼容。");
         }
+      }
+      if(g.execution!==undefined&&g.execution!==null){
+        const e=g.execution;
+        if(!e||!Number.isSafeInteger(e.lastCommandId)||e.lastCommandId<0||typeof e.started!=="boolean"||
+          typeof e.paused!=="boolean"||!Number.isInteger(e.capacity)||e.capacity<1||e.capacity>8||
+          !Array.isArray(e.jobs)||e.jobs.some(j=>!j||!validId(j.id)||typeof j.title!=="string"||
+          !Array.isArray(j.depends)||!j.depends.every(validId)||!Number.isInteger(j.attempt)||j.attempt<0||
+          !["queued","running","done","stopped","failed"].includes(j.state)))throw new Error("分步执行状态格式不兼容。");
       }
     }
     if (data.approvals.some(a => !a || !validId(a.id) || typeof a.title !== "string") ||
@@ -169,17 +386,17 @@
   }
   function lockControls() {
     $("refresh").disabled = busy;
-    $("create-goal").disabled = busy || !connected || ($("goal-mode").value === "group" && !$("goal-group").value);
+    $("create-goal").disabled = busy || !connected || blockedWrite() || ($("goal-mode").value === "group" && !$("goal-group").value);
     document.querySelectorAll("[data-mutate]").forEach(el => {
-      el.disabled = busy || !connected || el.dataset.fixedDisabled === "true";
+      el.disabled = busy || !connected || blockedWrite() || el.dataset.fixedDisabled === "true";
     });
-    $("edit-team").disabled = busy || !connected || !getTeam();
-    $("save-team").disabled = busy || !connected || !teamDraft || teamConflict();
-    $("add-milestone").disabled = busy || !connected || !getSchedule() || !!milestoneDraft;
-    $("save-milestone").disabled = busy || !connected || !milestoneDraft || milestoneConflict();
+    $("edit-team").disabled = busy || !connected || blockedWrite() || !getTeam();
+    $("save-team").disabled = busy || !connected || blockedWrite() || !teamDraft || teamConflict();
+    $("add-milestone").disabled = busy || !connected || blockedWrite() || !getSchedule() || !!milestoneDraft;
+    $("save-milestone").disabled = busy || !connected || blockedWrite() || !milestoneDraft || milestoneConflict();
     ["team-form", "milestone-form", "goal-form"].forEach(id => {
       $(id).querySelectorAll("input,select,textarea,button:not([data-mutate])").forEach(el => {
-        if (el.id !== "create-goal") el.disabled = writing || el.dataset.fixedDisabled === "true";
+        if (el.id !== "create-goal") el.disabled = writing || blockedWrite() || el.dataset.fixedDisabled === "true";
       });
     });
   }
@@ -195,9 +412,17 @@
   }
   async function refresh(silent = false) {
     if (busy) return;
+    if(instanceInvalidated){
+      if(!silent&&window.confirm("服务实例已更换。重新加载将丢弃未保存的表单草稿，并读取新工作区。确认重新加载？"))window.location.reload();
+      return;
+    }
     setBusy(true);
     try {
+      await clientInit;
       accept(await request("/api/state"));
+      if(clientStorageError){notify("本地请求编号存储不可用，写入已阻止。",true);return;}
+      if(await reconcilePending(silent))return;
+
       if (!silent) notify("已刷新工作台状态。");
       else if (connectionFailed) notify("本地连接已恢复，请核对当前操作状态。");
       connectionFailed = false;
@@ -209,22 +434,19 @@
     } finally { setBusy(false); }
   }
   async function mutate(path, payload, success, after) {
-    if (busy || !connected) return;
+    if (busy || !connected || blockedWrite()) return;
     writing = true;
     setBusy(true);
     try {
       const previous = snapshot;
-      const data = await request(path, payload);
-      const preferred = after ? after(data, previous) : selected;
+      const completed=after?data=>after(data,previous):null;
+      const data=await request(path,payload,false,completed);
+      const preferred=completed?completed(data):selected;
       accept(data, preferred);
       notify(success);
     } catch (err) {
-      if (err.uncertain) { connectionFailed = true; setConnection(false); }
-      if (err.status === 409) {
-        connectionFailed = true;
-        setConnection(false);
-      }
-      notify(err.message + " 可刷新核对服务端状态。", true);
+      if(!err.definitiveRejection){connectionFailed=true;setConnection(false);}
+      notify(err.message+(err.definitiveRejection?" 此操作未提交，可核对状态后选择其他操作。":" 可刷新核对服务端状态。"),true);
     } finally { writing = false; setBusy(false); }
   }
   function action(label, cls, handler, disabled = false) {
@@ -232,14 +454,105 @@
     n.type = "button";
     n.dataset.mutate = "true";
     if (disabled) n.dataset.fixedDisabled = "true";
-    n.disabled = busy || !connected || disabled;
+    n.disabled = busy || !connected || blockedWrite() || disabled;
     n.addEventListener("click", handler);
     return n;
   }
 
+  const executionFor=goal=>goal?.execution??null;
+  const jobsFor=goal=>executionFor(goal)?.jobs??list(goal?.jobs);
+  const executionVersion=goal=>executionFor(goal)?.lastCommandId??0;
+  const allJobsDone=goal=>jobsFor(goal).length>0&&jobsFor(goal).every(j=>isDone(j.state));
+  function executionCapacity(goal){return executionFor(goal)?.capacity??goal?.team_snapshot?.parallelism??2;}
+  function readyJobs(goal){
+    const jobs=jobsFor(goal),byId=new Map(jobs.map(j=>[idKey(j.id),j]));
+    return jobs.filter(j=>j.state==="queued"&&j.depends.every(id=>byId.has(idKey(id))&&isDone(byId.get(idKey(id)).state)));
+  }
+  function claimSlots(goal){
+    const local=executionCapacity(goal)-jobsFor(goal).filter(j=>isRunning(j.state)).length;
+    const globalLimit=snapshot?.team_config?.parallelism??2;
+    const globalRunning=list(snapshot?.goals).flatMap(jobsFor).filter(j=>isRunning(j.state)).length;
+    return Math.max(0,Math.min(local,globalLimit-globalRunning));
+  }
+  function canExecute(goal,command,jobId){
+    if(!goal||executionVersion(goal)>=Number.MAX_SAFE_INTEGER)return false;
+    const e=executionFor(goal),jobs=jobsFor(goal);
+    if(command==="start")return !e&&goal.status==="queued"&&jobs.length>0&&jobs.every(j=>j.state==="queued");
+    if(!e||!e.started||allJobsDone(goal))return false;
+    switch(command){
+      case "claim":return !e.paused&&readyJobs(goal).length>0&&claimSlots(goal)>0;
+      case "pause":return !e.paused;
+      case "resume":return e.paused;
+      case "finish":case "stop":case "retry":{
+        const j=jobs.find(row=>idKey(row.id)===idKey(jobId));if(!j)return false;
+        if(command==="finish")return j.state==="running"&&Number.isInteger(j.attempt)&&j.attempt>0;
+        if(command==="stop")return j.state==="queued"||j.state==="running";
+        return ["stopped","failed"].includes(j.state)&&j.attempt<0xffffffff;
+      }
+      default:return false;
+    }
+  }
+  async function executionCommand(goal,command,jobId){
+    if(busy||!connected||blockedWrite()||!canExecute(goal,command,jobId))return;
+    writing=true;setBusy(true);const observedVersion=executionVersion(goal);
+    const observedClaims=Math.min(readyJobs(goal).length,claimSlots(goal));
+    const observedJob=jobsFor(goal).find(j=>idKey(j.id)===idKey(jobId));
+    let gotFreshState=false;
+    try{
+      const fresh=await request("/api/state");gotFreshState=true;
+      const latest=fresh.goals.find(g=>idKey(g.id)===idKey(goal.id));
+      const latestJob=jobsFor(latest).find(j=>idKey(j.id)===idKey(jobId));accept(fresh,selected);
+      if(!latest||executionVersion(latest)!==observedVersion||!!executionFor(latest)!==!!executionFor(goal)||latest.status!==goal.status||
+        (observedJob&&(!latestJob||latestJob.state!==observedJob.state||latestJob.attempt!==observedJob.attempt))||
+        (command==="claim"&&observedClaims!==Math.min(readyJobs(latest).length,claimSlots(latest)))||!canExecute(latest,command,jobId)){
+        notify("执行状态已经变化。已刷新当前状态，请核对后重新选择操作。",true);return;
+      }
+      const payload={goal_id:latest.id,command_id:observedVersion+1,action:command};
+      if(["finish","stop","retry"].includes(command))payload.job_id=latestJob.id;
+      if(command==="finish")payload.attempt=latestJob.attempt;
+      const data=await request("/api/execution",payload);
+      accept(data,selected);
+      const committed=executionFor(data.goals.find(g=>idKey(g.id)===idKey(latest.id)))?.events?.find(e=>e.id===payload.command_id);
+      if(command==="claim"&&committed?.kind?.kind==="claimed"&&Array.isArray(committed.kind.leases)){
+        notify("本次实际领取 "+committed.kind.leases.length+" 项任务，已同步持久状态。");
+      }else notify("本地分步执行状态已同步。");
+    }catch(err){
+      if(!gotFreshState||!err.definitiveRejection){connectionFailed=true;setConnection(false);}
+      notify(err.message+(err.definitiveRejection?" 此指令未提交，可核对后选择其他操作。":" 未自动重试任何指令；请刷新核对执行状态。"),true);
+    }finally{writing=false;setBusy(false);}
+  }
+  function executionAction(goal,command,label,cls,jobId){
+    const b=action(label,cls,()=>executionCommand(goal,command,jobId),!canExecute(goal,command,jobId));
+    b.dataset.executionAction=command;b.dataset.executionGoalId=String(goal.id);
+    if(jobId!==undefined){b.dataset.executionJobId=String(jobId);const j=jobsFor(goal).find(j=>idKey(j.id)===idKey(jobId));b.setAttribute("aria-label",label+"：任务 #"+jobId+(j?" · "+j.title:""));}
+    return b;
+  }
+  function displayExecution(goal){
+    const e=executionFor(goal),panel=dom("section","execution-panel");
+    panel.dataset.executionGoalId=String(goal.id);panel.dataset.commandId=String(executionVersion(goal));
+    panel.dataset.executionStatus=e?(allJobsDone(goal)?"done":e.paused?"paused":goal.status):"not_started";
+    add(panel,add(dom("div","execution-heading"),dom("h3","","分步执行"),dom("span","badge neutral","仅本地合成")));
+    if(!e){
+      add(panel,dom("p","muted",allJobsDone(goal)?"此目标已一键完成，不能再重复执行。":"逐步领取就绪任务并手动确认合成完成。保存执行进度，不调用任何模型或外部工具。"),
+        add(dom("div","actions"),executionAction(goal,"start","开始分步执行","")));
+      return panel;
+    }
+    const jobs=jobsFor(goal),running=jobs.filter(j=>isRunning(j.state)).length,ready=readyJobs(goal).length,slots=claimSlots(goal);
+    add(panel,add(dom("div","execution-meta"),badge(allJobsDone(goal)?"done":e.paused?"paused":goal.status),
+      dom("span","","本目标运行中 "+running+" / "+executionCapacity(goal)),dom("span","","就绪 "+ready),dom("span","","已记录指令 #"+e.lastCommandId)));
+    add(panel,dom("p","muted",allJobsDone(goal)?"全部合成任务已完成，可在审批中心验收。":
+      e.paused?"已暂停领取新任务。运行中的合成任务仍可完成或停止；也可以重试已停止的任务。":"领取下一批就绪任务后，分别在任务卡中完成合成执行；不会自动调用模型。"));
+    if(!allJobsDone(goal)){
+      add(panel,add(dom("div","actions"),executionAction(goal,"claim","领取就绪任务（当前预计 "+(e.paused?0:Math.min(ready,slots))+"）","primary"),
+        e.paused?executionAction(goal,"resume","恢复领取",""):executionAction(goal,"pause","暂停领取","")));
+      if(!e.paused&&!running&&!ready)add(panel,dom("p","execution-hint","当前没有可领取任务。检查失败、停止或未满足的依赖；按需重试任务。"));
+      if(!e.paused&&ready>0&&slots<=0)add(panel,dom("p","execution-hint","并发容量已用完。等待其他合成任务完成或停止后再领取。"));
+    }
+    return panel;
+  }
   function displayMetrics() {
     const goals = snapshot ? snapshot.goals : [];
-    const jobs = goals.flatMap(g => g.jobs);
+    const jobs=goals.flatMap(jobsFor);
     const pending = snapshot ? snapshot.approvals.filter(a => needsDecision(a.status)).length : 0;
     const metrics = [
       ["目标", goals.length, "工作项总数"],
@@ -277,7 +590,7 @@
         dom("p", "muted", snapshot ? "从左侧或上方新建目标，然后开始本地演示协作。" : "等待连接本地服务；连接后可新建目标。"));
       return;
     }
-    const jobs = goal.jobs;
+    const jobs=jobsFor(goal);
     const done = jobs.filter(j => isDone(j.state)).length;
     const count = jobs.length;
     const running = isRunning(goal.status);
@@ -285,8 +598,8 @@
     progress.value = done; progress.max = count || 1;
     progress.setAttribute("aria-label", "当前目标任务完成进度");
     const terminal = isDone(goal.status);
-    const runnable = String(goal.status).toLowerCase() === "queued";
-    const run = action(running ? "演示执行中" : terminal ? "演示已完成" : runnable ? "开始本地演示" : "当前不可运行", "primary", () => {
+    const runnable=!executionFor(goal)&&String(goal.status).toLowerCase()==="queued";
+    const run = action(executionFor(goal)?"已启用分步执行":running ? "演示执行中" : terminal ? "演示已完成" : runnable ? "开始本地演示" : "当前不可运行", "primary", () => {
       mutate("/api/demo/run", { goal_id: goal.id }, "演示运行已提交。");
     }, !runnable);
     const approval = snapshot.approvals.find(a => a.goal_id !== undefined && idKey(a.goal_id) === selected);
@@ -299,7 +612,7 @@
       add(dom("div", "heading"), dom("h2", "current-title", goal.title), badge(goal.status)),
       dom("p", "muted", "目标 #" + goal.id + " · 本地固定模板，不调用真实模型"),
       add(dom("div", "progress-line"), dom("span", "", "已完成任务"), dom("strong", "", done + " / " + count)),
-      progress, dispatch, teamInfo, reviewInfo, add(dom("div", "actions"), run));
+      progress, dispatch, teamInfo, reviewInfo, add(dom("div", "actions"), run), displayExecution(goal));
   }
 
   // Kahn-style layering. Cyclic or missing dependencies remain visible as unresolved
@@ -326,6 +639,13 @@
     if (j.owner) add(card, dom("p", "dependency", "成员：" + j.owner));
     if (Number.isInteger(j.attempt)) add(card, dom("p", "dependency", "执行次数：" + j.attempt));
     if (j.error) add(card, dom("p", "error-text", j.error));
+    if(executionFor(goal)&&!allJobsDone(goal)){
+      const operations=[];
+      if(j.state==="running")operations.push(executionAction(goal,"finish","完成演示任务","primary",j.id));
+      if(["queued","running"].includes(j.state))operations.push(executionAction(goal,"stop","停止任务","danger",j.id));
+      if(["stopped","failed"].includes(j.state))operations.push(executionAction(goal,"retry","重试任务","",j.id));
+      if(operations.length)add(card,add(dom("div","actions execution-job-actions"),...operations));
+    }
     if (j.output) {
       const details = add(dom("details"), dom("summary", "", "查看任务产出"), dom("pre", "", j.output));
       const key = idKey(goal.id) + ":" + idKey(j.id);
@@ -339,7 +659,7 @@
     return card;
   }
   function displayWorkflow(goal) {
-    const jobs = goal ? goal.jobs : [];
+    const jobs=jobsFor(goal);
     $("job-count").textContent = jobs.length + " 项任务";
     if (!jobs.length) { replace($("workflow-body"), blank(goal ? "暂无任务。启动本地演示后查看自动派工。" : "选择目标后查看任务与依赖。")); return; }
     const { layers, unresolved } = arrange(jobs);
@@ -621,7 +941,7 @@
   }
   function displayEvents() {
     const rows = snapshot ? snapshot.events : [];
-    $("event-count").textContent = rows.length + " 条记录";
+    $("event-count").textContent=rows.length+" 条记录"+(snapshot?.events_discarded>0?"（已省略 "+snapshot.events_discarded+" 条较早事件，当前从 #"+(rows[0]?.seq??"—")+" 开始）":"");
     if (!rows.length) { replace($("event-list"), blank(snapshot ? "暂无记录。执行操作后将在这里显示。" : "等待读取事件记录。")); return; }
     const newest = rows.slice().reverse();
     const items = newest.map(e => add(dom("li", "event"),
@@ -652,11 +972,10 @@
     const group = $("goal-group").value;
     if (mode === "group" && !group) { notify("请选择已保存的小组。", true); return; }
     const payload = getTeam() ? { title, mode, ...(mode === "group" ? { group } : {}) } : { title };
-    mutate("/api/goals", payload, "目标已创建。", (data, previous) => {
-      const before = new Set(list(previous && previous.goals).map(g => idKey(g.id)));
-      const created = data.goals.find(g => !before.has(idKey(g.id)));
-      if (input.value.trim() === title) input.value = "";
-      return created ? created.id : selected;
+    mutate("/api/goals",payload,"目标已创建。",data=>{
+      const createdId=data.mutation_receipt?.created_goal_id;
+      if(input.value.trim()===title)input.value="";
+      return Number.isSafeInteger(createdId)&&data.goals.some(g=>g.id===createdId)?createdId:selected;
     });
   });
   $("goal-mode").addEventListener("change", () => { groupControls(); lockControls(); });
@@ -714,5 +1033,9 @@
   refresh(true);
   // Only refresh while the tab is active. Never re-submit any mutation.
   timer = setInterval(() => { if (!document.hidden && !busy) refresh(true); }, 8000);
-  window.addEventListener("pagehide", () => clearInterval(timer), { once: true });
+  window.addEventListener("pagehide",()=>{
+    pageClosed=true;clientReady=false;clearInterval(timer);
+    if(clientLease){clientLease.release();clientLease=null;}
+  },{once:true});
+  window.addEventListener("pageshow",event=>{if(event.persisted)window.location.reload();});
 })();

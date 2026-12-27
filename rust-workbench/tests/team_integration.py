@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from http_smoke import require, running
+from http_smoke import require, running, semantic_state
 
 
 def member(name, *, group="", reviewer="", role="任务执行", provider="demo"):
@@ -169,7 +169,7 @@ def exercise(binary):
             run_demo(client, large["id"])
             saved = client.data("GET", "/api/state")
         with running(binary, db) as client:
-            require(client.data("GET", "/api/state") == saved, "Team or goal snapshots lost at restart")
+            require(semantic_state(client.data("GET", "/api/state")) == semantic_state(saved), "Team or goal snapshots lost at restart")
     print("PASS: team validation, group/external reviewer, all/leader plans, frozen owners, 64-member demo, durable restart")
 
 

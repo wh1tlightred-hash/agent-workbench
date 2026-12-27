@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from http_smoke import require, running
+from http_smoke import require, running, semantic_state
 
 PATH = "/api/milestones"
 STATE = "/api/state"
@@ -141,7 +141,7 @@ def exercise(binary):
             saved = c.data("GET", STATE)
             require(saved == state, "Final plan differed from stored snapshot")
         with running(binary, db) as c:
-            require(c.data("GET", STATE) == saved, "Milestones/history were not durable across restart")
+            require(semantic_state(c.data("GET", STATE)) == semantic_state(saved), "Milestones/history were not durable across restart")
     print("PASS: milestones goal linkage, version guards, DAG, evidence, transitive review, provenance, removal and restart")
 
 

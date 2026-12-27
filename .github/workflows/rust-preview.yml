@@ -40,21 +40,37 @@ jobs:
         run: cargo test --locked
       - name: Build the preview CLI
         run: cargo build --locked
+      - name: Full app fresh-document identity lifecycle (Node DOM/lock mock)
+        if: runner.os == 'Linux'
+        run: node tests/ui_identity_node.mjs
       - name: Offline HTTP lifecycle and restart
         run: python tests/http_smoke.py
       - name: Team customization, snapshot-scoped planning and restart
         run: python tests/team_integration.py
       - name: Project milestone dependencies and restart
         run: python tests/milestone_integration.py
+      - name: Durable offline execution lifecycle and recovery
+        run: python tests/execution_integration.py
+      - name: Exclusive database host ownership and recovery after owner exit
+        run: python tests/host_ownership_integration.py
       - name: Build Windows release CLI preview
         if: runner.os == 'Windows'
         run: cargo build --release --locked
-      - name: Verify Windows release CLI preview offline
+      - name: Verify Windows release CLI lifecycle
         if: runner.os == 'Windows'
-        run: |
-          python tests/http_smoke.py --binary target/release/agent-workbench.exe
-          python tests/team_integration.py --binary target/release/agent-workbench.exe
-          python tests/milestone_integration.py --binary target/release/agent-workbench.exe
+        run: python tests/http_smoke.py --binary target/release/agent-workbench.exe
+      - name: Verify Windows release team planning
+        if: runner.os == 'Windows'
+        run: python tests/team_integration.py --binary target/release/agent-workbench.exe
+      - name: Verify Windows release milestones
+        if: runner.os == 'Windows'
+        run: python tests/milestone_integration.py --binary target/release/agent-workbench.exe
+      - name: Verify Windows release durable execution
+        if: runner.os == 'Windows'
+        run: python tests/execution_integration.py --binary target/release/agent-workbench.exe
+      - name: Verify Windows release exclusive database host ownership
+        if: runner.os == 'Windows'
+        run: python tests/host_ownership_integration.py --binary target/release/agent-workbench.exe
       - name: Upload tested Windows CLI (7-day preview artifact)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

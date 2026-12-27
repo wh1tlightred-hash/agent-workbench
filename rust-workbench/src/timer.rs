@@ -129,6 +129,8 @@ impl std::error::Error for ScheduleError {}
 pub struct Schedule {
     spec: ScheduleSpec,
     lifecycle: Lifecycle,
+    // A genuine null is the initial cursor; an omitted field is corrupt state.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     last_considered: Option<u64>,
     planned_runs: u32,
 }
@@ -571,6 +573,44 @@ mod tests {
         assert_eq!(next.key.project_id, proposed.key.project_id);
         assert_eq!(next.key.schedule_id, proposed.key.schedule_id);
         assert_eq!(next.key.ordinal, 1);
+    }
+
+    #[test]
+    fn restart_requires_cursor_key_and_accepts_an_explicit_initial_null() {
+        let initial = serde_json::to_value(schedule()).unwrap();
+        assert_eq!(
+            initial.get("last_considered"),
+            Some(&serde_json::Value::Null)
+        );
+        let mut restored: Schedule = serde_json::from_value(initial).unwrap();
+        assert_eq!(restored, schedule());
+        let blocked = PollAuthority {
+            user_approved: false,
+            ..approved()
+        };
+        expect_skip(
+            restored.poll(100, blocked).unwrap(),
+            NoRunReason::ApprovalMissing,
+            1,
+        );
+        let mut state = serde_json::to_value(restored).unwrap();
+        assert_eq!(state["planned_runs"], 0);
+        let mut intact: Schedule = serde_json::from_value(state.clone()).unwrap();
+        expect_skip(
+            intact.poll(100, approved()).unwrap(),
+            NoRunReason::AlreadyConsidered,
+            0,
+        );
+        assert_eq!(
+            state.as_object_mut().unwrap().remove("last_considered"),
+            Some(serde_json::json!(0))
+        );
+        assert!(
+            serde_json::from_value::<Schedule>(state)
+                .unwrap_err()
+                .to_string()
+                .contains("last_considered")
+        );
     }
 
     #[test]

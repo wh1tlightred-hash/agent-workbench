@@ -1,0 +1,48 @@
+name: Rust provider transport safety tests
+
+on:
+  push:
+    paths:
+      - 'rust-provider-http/**'
+      - 'rust-workbench/**'
+      - '.github/workflows/rust-provider-http.yml'
+  pull_request:
+    paths:
+      - 'rust-provider-http/**'
+      - 'rust-workbench/**'
+      - '.github/workflows/rust-provider-http.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  local-mock-transport:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            toolchain: stable
+          - os: windows-latest
+            toolchain: stable
+          - os: ubuntu-latest
+            toolchain: '1.85.0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust toolchain
+        run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
+      - name: Fetch locked dependencies
+        run: cargo +${{ matrix.toolchain }} fetch --locked --manifest-path rust-provider-http/Cargo.toml
+      - name: Check formatting and lint on stable
+        if: matrix.toolchain == 'stable'
+        run: |
+          rustup component add rustfmt clippy --toolchain stable
+          cargo +stable fmt --manifest-path rust-provider-http/Cargo.toml --check
+          cargo +stable clippy --offline --locked --manifest-path rust-provider-http/Cargo.toml --all-targets -- -D warnings
+      - name: Verify locked Rust transport with synthetic servers only
+        run: cargo +${{ matrix.toolchain }} test --offline --locked --manifest-path rust-provider-http/Cargo.toml
