@@ -363,7 +363,7 @@ fn exact_completed_predecessor_is_required_and_valid_chain_replays_only_once() {
         .unwrap();
     assert!(!String::from_utf8(bytes).unwrap().contains(MARKER));
     drop(ledger);
-    let reopened = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    let mut reopened = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
     assert!(
         reopened.runs()[1]
             .predecessor()
@@ -373,6 +373,27 @@ fn exact_completed_predecessor_is_required_and_valid_chain_replays_only_once() {
         reopened.check_reservation_available(&graph.task_scope(2, 2).unwrap()),
         Err(LedgerError::DuplicateAttempt)
     );
+    let mut historical = catalog();
+    let exact = foreign_handoff(
+        &mut historical,
+        &graph,
+        1,
+        MARKER,
+        "fixture:artifact-success",
+    );
+    let spec = approve(
+        &mut historical,
+        &graph,
+        2,
+        1,
+        2,
+        "fixture:review",
+        Some(exact.key),
+    );
+    let revision = reopened.revision();
+    let receipt = reopened.reserve(req(3), spec, 1).unwrap();
+    assert!(receipt.receipt.replayed && receipt.prepared.is_none());
+    assert_eq!(reopened.revision(), revision);
     assert_eq!(reopened.dispatch_commits(), 2);
 }
 
@@ -445,10 +466,13 @@ fn restart_exposes_graph_but_never_rehydrates_handoff_authority_or_dispatches() 
     assert_eq!(ledger.dispatch_commits(), 1);
     assert_eq!(ledger.runs().len(), 1);
     let fresh_catalog = catalog();
-    // The durable readiness predicate alone is not permission to read or
-    // reconstruct a handoff. A fresh catalog has no approved artifact.
+    // The old producer metadata remains visible, but a new owner epoch
+    // cannot admit a reviewer. A fresh catalog also has no approved artifact.
     let s = graph.task_scope(2, 1).unwrap();
-    assert_eq!(ledger.check_reservation_available(&s), Ok(()));
+    assert_eq!(
+        ledger.check_reservation_available(&s),
+        Err(LedgerError::Dependency)
+    );
     assert!(
         fresh_catalog
             .review_work_order(WorkOrderDraft {
@@ -494,6 +518,7 @@ fn corrupt_predecessor_terminal_event_or_causal_order_fails_closed() {
         "artifact_hash",
         "artifact_size",
         "missing_artifact",
+        "owner_epoch",
     ] {
         let temp = Temp::new();
         let path = temp.file();
@@ -529,6 +554,10 @@ fn corrupt_predecessor_terminal_event_or_causal_order_fails_closed() {
             }
             "artifact_size" => {
                 value["runs"][0]["artifact_declaration"]["bytes"] = serde_json::json!(1)
+            }
+            "owner_epoch" => {
+                value["owner_epoch"] = serde_json::json!(2);
+                value["runs"][1]["owner_epoch"] = serde_json::json!(2);
             }
             "missing_artifact" => {
                 value["runs"][0]
@@ -591,4 +620,149 @@ fn completed_claim_without_producer_declaration_is_unknown_and_holds_slot() {
     assert_eq!(ledger.active_slots(None), 1);
     assert_eq!(ledger.dispatch_commits(), 1);
     assert_eq!(ledger.runs()[0].phase(), settled.phase);
+}
+
+#[test]
+fn old_catalog_and_sealed_reviewer_spec_cannot_authorize_after_owner_recovery() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    let mut ledger = create(&path, &graph);
+    let mut c = catalog();
+    let handoff = producer(&mut ledger, &mut c, &graph);
+    // This trusted Rust caller deliberately keeps the old catalog and sealed,
+    // not-yet-reserved reviewer spec alive across the owner epoch change.
+    let old_spec = approve(&mut c, &graph, 2, 1, 2, "fixture:review", Some(handoff.key));
+    drop(ledger);
+    let mut ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    let revision = ledger.revision();
+    assert_eq!(
+        ledger.reserve(req(3), old_spec, 1).err(),
+        Some(LedgerError::Dependency)
+    );
+    assert_eq!(
+        ledger.check_reservation_available(&graph.task_scope(2, 1).unwrap()),
+        Err(LedgerError::Dependency)
+    );
+    assert_eq!(ledger.revision(), revision);
+    assert_eq!(ledger.receipt(&req(3)).unwrap(), ReceiptStatus::Unknown);
+    assert_eq!(ledger.runs().len(), 1);
+    assert_eq!(ledger.dispatch_commits(), 1);
+}
+
+fn snapshot_bytes(path: &Path) -> Vec<u8> {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row("SELECT payload FROM awb_run_snapshot WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+fn write_snapshot(path: &Path, value: &serde_json::Value) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE awb_run_snapshot SET payload=?1 WHERE id=1",
+            [serde_json::to_vec(value).unwrap()],
+        )
+        .unwrap();
+}
+const OTHER_CLIENT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+fn other_req(seq: u64) -> RequestKey {
+    RequestKey::new(OTHER_CLIENT, seq).unwrap()
+}
+
+#[test]
+fn cross_client_retained_reviewer_reserve_cannot_precede_producer_activate() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    let mut ledger = create(&path, &graph);
+    let mut c = catalog();
+    let h = producer(&mut ledger, &mut c, &graph);
+    ledger
+        .reserve(
+            other_req(1),
+            approve(&mut c, &graph, 2, 1, 2, "fixture:review", Some(h.key)),
+            1,
+        )
+        .unwrap();
+    drop(ledger);
+    let mut value: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
+    let receipts = value["receipts"].as_array_mut().unwrap();
+    assert_eq!(receipts.len(), 3);
+    // A1 producer Reserve, A2 producer Activate, B1 reviewer Reserve.
+    // Keep all digests, phases, run rows and per-client sequence order; swap
+    // only A2/B1. Per-dispatch checks alone used to accept this impossibility.
+    receipts.swap(1, 2);
+    write_snapshot(&path, &value);
+    let revision = raw_revision(&path);
+    assert_eq!(
+        Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).err(),
+        Some(LedgerError::CorruptStore)
+    );
+    assert_eq!(raw_revision(&path), revision);
+}
+
+#[test]
+fn full_receipt_tail_requires_later_reviewer_reserve_but_allows_old_producer_eviction() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    let mut ledger = create(&path, &graph);
+    let mut c = catalog();
+    let h = producer(&mut ledger, &mut c, &graph);
+    // 2 producer receipts plus 127 reviewer reserve/stop pairs = full ring.
+    // No reviewer child is run. Same-owner attempts may retry cancelled work.
+    for attempt in 1..=127u32 {
+        let seq = u64::from(attempt) * 2 + 1;
+        let spec = approve(
+            &mut c,
+            &graph,
+            2,
+            attempt,
+            u64::from(attempt) + 1,
+            "fixture:review",
+            Some(h.key.clone()),
+        );
+        let d = spec.envelope().identity.clone();
+        ledger.reserve(req(seq), spec, 1).unwrap();
+        ledger.stop(req(seq + 1), &d).unwrap();
+    }
+    let prior: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
+    assert_eq!(prior["receipts"].as_array().unwrap().len(), 256);
+    let spec = approve(&mut c, &graph, 2, 128, 129, "fixture:review", Some(h.key));
+    let last = spec.envelope().identity.clone();
+    ledger.reserve(other_req(1), spec, 1).unwrap();
+    let mut forged: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
+    assert_eq!(forged["receipts"][0]["action"], "activate");
+    assert_eq!(forged["receipts"].as_array().unwrap().len(), 256);
+    // Replace the valid rolling tail by its previous full list, leaving the
+    // newest reviewer row and B1 high-water mark but omitting its later receipt.
+    // W.Activate is retained in the forged full list; the later R.Reserve must
+    // not be absent even when other clients' oldest prefixes have rotated.
+    forged["receipts"] = prior["receipts"].clone();
+    // Positive control: actually stop the last reservation, rotating both
+    // producer receipts out. All old reviewer rows/edges remain coherent.
+    ledger.stop(other_req(2), &last).unwrap();
+    drop(ledger);
+    let ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    assert_eq!(ledger.receipt(&req(2)).unwrap(), ReceiptStatus::Expired);
+    assert!(matches!(
+        ledger.receipt(&req(3)).unwrap(),
+        ReceiptStatus::Applied(_)
+    ));
+    assert!(matches!(
+        ledger.receipt(&other_req(1)).unwrap(),
+        ReceiptStatus::Applied(_)
+    ));
+    assert_eq!(ledger.dispatch_commits(), 1);
+    drop(ledger);
+    write_snapshot(&path, &forged);
+    let revision = raw_revision(&path);
+    assert_eq!(
+        Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).err(),
+        Some(LedgerError::CorruptStore)
+    );
+    assert_eq!(raw_revision(&path), revision);
 }

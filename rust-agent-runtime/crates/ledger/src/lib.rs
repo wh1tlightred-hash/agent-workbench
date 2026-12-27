@@ -563,7 +563,12 @@ impl Snapshot {
         }
         Ok(())
     }
-    fn bind_envelope(&self, envelope: &WireEnvelope, generation: u64) -> Result<Binding> {
+    fn bind_envelope(
+        &self,
+        envelope: &WireEnvelope,
+        generation: u64,
+        owner_epoch: Option<u64>,
+    ) -> Result<Binding> {
         let mut binding = Binding::from_envelope(envelope, generation)?;
         if let Some(plan) = &self.plan {
             plan.graph
@@ -574,12 +579,20 @@ impl Snapshot {
                 predecessor: envelope.work.handoffs.first().map(|h| h.reference.clone()),
             });
         }
-        self.check_graph_binding(&binding, &self.runs)?;
+        self.check_graph_binding(&binding, &self.runs, owner_epoch)?;
         Ok(binding)
     }
-    // `earlier` is the retained causal prefix during snapshot validation,
-    // and the whole current run list when checking a new sealed reservation.
-    fn check_graph_binding(&self, binding: &Binding, earlier: &[RunRecord]) -> Result<()> {
+    // `earlier` is the causal prefix during snapshot validation; for a
+    // reservation it is the current retained run list. A historical edge
+    // must share its recorded owner epoch. New authorization must use the
+    // current epoch. `None` is only for deriving the exact replay identity
+    // before any new admission; it cannot create a permit.
+    fn check_graph_binding(
+        &self,
+        binding: &Binding,
+        earlier: &[RunRecord],
+        owner_epoch: Option<u64>,
+    ) -> Result<()> {
         let (plan, edge) = match (&self.plan, &binding.graph) {
             (None, None) => return Ok(()),
             (Some(plan), Some(edge)) => (plan, edge),
@@ -611,6 +624,7 @@ impl Snapshot {
                     != (Phase::Terminal {
                         outcome: Terminal::Completed,
                     })
+                    || owner_epoch.is_some_and(|epoch| run.owner_epoch != epoch)
                     || run.binding.launch_sha256 != reference.producer_launch_sha256
                     || run.event_sha256() != Some(reference.producer_event_sha256.as_str())
                     || run.graph_sha256() != Some(plan.plan_sha256.as_str())
@@ -716,7 +730,7 @@ impl Snapshot {
         for (index, r) in self.runs.iter().enumerate() {
             let d = r.identity();
             if self
-                .check_graph_binding(&r.binding, &self.runs[..index])
+                .check_graph_binding(&r.binding, &self.runs[..index], Some(r.owner_epoch))
                 .is_err()
                 || !self.valid_artifact_declaration(r)
                 || !r.valid(&self.workspace, self.owner_epoch)
@@ -766,7 +780,9 @@ impl Snapshot {
         // Each lifecycle action can occur once per dispatch; before rollover
         // the complete reserve/activation prefix must also be present.
         let mut dispatch_history = BTreeMap::<&str, u8>::new();
-        for r in &self.receipts {
+        let mut reserve_positions = BTreeMap::<&str, usize>::new();
+        let mut activate_positions = BTreeMap::<&str, usize>::new();
+        for (position, r) in self.receipts.iter().enumerate() {
             if !r.key.valid()
                 || !hex(&r.digest, 64)
                 || self.highwater(&r.key.client).is_none_or(|n| n < r.key.seq)
@@ -804,6 +820,15 @@ impl Snapshot {
                 return Err(Error::CorruptStore);
             }
             *history |= action_bit;
+            match r.action {
+                Action::Reserve => {
+                    reserve_positions.insert(dispatch, position);
+                }
+                Action::Activate => {
+                    activate_positions.insert(dispatch, position);
+                }
+                _ => {}
+            }
             // A receipt states the phase when committed, but must also be
             // a possible predecessor of the retained current run. Merely
             // matching the action/hash is insufficient (e.g. a forged
@@ -890,6 +915,24 @@ impl Snapshot {
                     }
                 ) && (complete_history || actions != 0)
                     && actions & 16 == 0)
+        }) {
+            return Err(Error::CorruptStore);
+        }
+        // The retained receipt tail is globally ordered, not merely ordered
+        // within each client or dispatch. If the predecessor's Activate is
+        // retained, its reviewer's strictly later Reserve must also remain.
+        // If the older Activate really was evicted, no order can be recovered
+        // from that missing prefix; the durable run/edge validation still holds.
+        if self.runs.iter().any(|run| {
+            run.predecessor().is_some_and(|predecessor| {
+                activate_positions
+                    .get(predecessor.producer_dispatch_id.as_str())
+                    .is_some_and(|activate| {
+                        reserve_positions
+                            .get(run.identity().dispatch_id.as_str())
+                            .is_none_or(|reserve| reserve <= activate)
+                    })
+            })
         }) {
             return Err(Error::CorruptStore);
         }
@@ -1203,18 +1246,6 @@ impl Ledger {
             return Err(Error::Scope);
         }
         self.s.graph_scope(scope)?;
-        if self.s.plan.is_some()
-            && scope.job_id == 2
-            && !self.s.runs.iter().any(|r| {
-                r.identity().job_id == 1
-                    && r.phase
-                        == (Phase::Terminal {
-                            outcome: Terminal::Completed,
-                        })
-            })
-        {
-            return Err(Error::Dependency);
-        }
         if self.s.runs.len() >= MAX_RUNS {
             return Err(Error::Limit);
         }
@@ -1230,6 +1261,19 @@ impl Ledger {
         }) {
             return Err(Error::DuplicateAttempt);
         }
+        if self.s.plan.is_some()
+            && scope.job_id == 2
+            && !self.s.runs.iter().any(|r| {
+                r.identity().job_id == 1
+                    && r.owner_epoch == self.s.owner_epoch
+                    && r.phase
+                        == (Phase::Terminal {
+                            outcome: Terminal::Completed,
+                        })
+            })
+        {
+            return Err(Error::Dependency);
+        }
         if self.s.active(None) >= self.s.limits.global as usize
             || self.s.active(Some(&scope.project_id)) >= self.s.limits.per_project as usize
         {
@@ -1243,7 +1287,9 @@ impl Ledger {
         spec: LaunchSpec,
         generation: u64,
     ) -> Result<Reservation> {
-        let binding = self.s.bind_envelope(spec.envelope(), generation)?;
+        // Validate the exact content binding first so a historic request may
+        // return its durable receipt without resurrecting handoff authority.
+        let binding = self.s.bind_envelope(spec.envelope(), generation, None)?;
         let digest = hash(&binding)?;
         if let Some(receipt) = self.replay(&key, Action::Reserve, &digest)? {
             return Ok(Reservation {
@@ -1251,6 +1297,8 @@ impl Ledger {
                 prepared: None,
             });
         }
+        self.s
+            .check_graph_binding(&binding, &self.s.runs, Some(self.s.owner_epoch))?;
         let d = &binding.identity;
         if !binding.valid(&self.s.workspace) {
             return Err(Error::Scope);
@@ -1326,7 +1374,11 @@ impl Ledger {
         let (envelope, gate) = catalog
             .start_synthetic(spec, &b.identity.scope())
             .map_err(|_| Error::Authorization)?;
-        if self.s.bind_envelope(&envelope, b.grant_generation)? != *b {
+        if self
+            .s
+            .bind_envelope(&envelope, b.grant_generation, Some(self.s.owner_epoch))?
+            != *b
+        {
             return Err(Error::Authorization);
         }
         let mut next = self.s.clone();
@@ -1368,7 +1420,11 @@ impl Ledger {
             return Err(Error::StaleWorker);
         }
         if !self.s.grant_live(b)
-            || self.s.bind_envelope(&permit.envelope, b.grant_generation)? != *b
+            || self.s.bind_envelope(
+                &permit.envelope,
+                b.grant_generation,
+                Some(self.s.owner_epoch),
+            )? != *b
             || catalog
                 .revalidate_started(&permit.gate, &permit.envelope)
                 .is_err()

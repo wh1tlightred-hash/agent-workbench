@@ -76,3 +76,13 @@ belongs to the same plan. The plan/edge/declaration are status metadata, not
 permission reconstruction. There is no auto-relaunch, automatic handoff
 restoration, or artifact-body persistence. A fresh catalog cannot turn
 persisted metadata into a usable handoff; owner must remain fail-closed.
+
+A new reviewer admission requires its completed producer in the current owner
+epoch. A previously retained in-memory catalog or sealed but unreserved
+reviewer spec cannot cross recovery, even in a trusted Rust embedding. Stored
+historical edges compare their two recorded epochs rather than the current
+owner epoch; exact receipt replay returns only the old receipt, never a permit.
+Retained receipt validation is also global across graph edges: if producer
+Activate remains in the rolling tail, a later reviewer Reserve must remain
+and follow it even across different client sequences. An actually evicted
+producer prefix is allowed, not reconstructed.

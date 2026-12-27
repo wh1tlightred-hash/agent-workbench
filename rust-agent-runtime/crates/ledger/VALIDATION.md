@@ -48,3 +48,21 @@ without a second permit, wrong descriptor/plan before any mutation,
 metadata-only recovery without rehydrated handoff authority, blocked missing
 producer declaration (Unknown/slot retained), and six corrupted retained
 predecessor cases (event, phase, order, declaration hash/size/missing).
+
+## Stage 3 targeted graph epoch/receipt review repairs
+Exact published parent `482036270f67c91e45f6f3eb0552484b9fa6fa13`, Linux
+Rust/Cargo 1.101.0 locked offline. On unchanged production code the new
+`fixed_dag` tests produced 4 PASS / 4 FAIL: old live catalog + sealed
+not-yet-reserved reviewer spec could reserve after owner recovery; a forged
+historical reviewer owner epoch passed; the cross-client A1/B1/A2 order
+passed; and the full receipt tail accepted an omitted later reviewer Reserve
+even with the producer's Activate retained. All four failures were the exact
+expected assertions (received no error, not Dependency/CorruptStore).
+
+After the narrow repairs the complete ledger suite passed 31/31 (1 unit,
+22 durability, 8 fixed DAG). Strict Clippy `--all-targets -- -D warnings`
+and fmt check also passed. Historical same-owner edges and exact replay after
+recovery remain valid without another permit; new approval and preflight fail
+closed after owner recovery. A genuinely rotated tail (producer receipts
+expired, later reviewer receipts retained) reopens successfully. No live
+Agent/model/DSH process used; synthetic event tests and SQLite only.
