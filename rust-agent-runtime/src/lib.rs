@@ -6,4 +6,4 @@ mod artifact;
 mod session;
 mod workspace;
 pub use session::{Command, RuntimeSession, Scenario};
-pub use workspace::{Marker, WorkspaceError, initialize};
+pub use workspace::{Marker, WorkspaceError, initialize, initialize_dag};

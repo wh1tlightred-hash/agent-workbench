@@ -46,3 +46,28 @@ same or older attempt is refused already at review time even if the
 caller loses the sealed launch spec or a durable reservation later
 fails or is uncertain. A strictly larger attempt still needs fresh
 approval and must pass the durable ledger's attempt/capacity rules.
+
+## Fixed two-node synthetic review graph
+
+The optional FixedReviewGraph data shape binds workspace/project/goal/run,
+worker job 1 / assigned member, reviewer job 2 / distinct assigned member,
+exact two bounded public SyntheticProcess route descriptors, and fixture
+SHA-256. The only topology is job 1 → job 2; no edge/cycle DSL or arbitrary
+instruction/role can be expressed. Strict decoded graph validation does not
+grant approval. The trusted caller and ledger must persist its exact digest,
+and the supervisor independently pins the executable.
+
+Graph validation restricts worker to the finite synthetic scenarios and no
+sources/handoffs/deps; reviewer gets exactly one trusted Public result.txt
+from worker job 1, with depends=[1] and no private sources or ancestry. An
+ArtifactRef now carries exact producer dispatch/work/launch/event hashes.
+CompletionReceipt obtains its accepted event hash from u64 big-endian line
+length + exact accepted raw line bytes, the same framing as the ledger.
+Handoff approval checks body size/hash against the actual completion
+declaration and current catalog/source/audience; the ledger must match the
+reference's predecessor identity, launch/event hash and terminal completion
+against its committed run before reviewer reservation. Structs/decode/digests
+are data only, not permission. No local file, persisted reference or arbitrary
+wire text can recreate a catalog handoff on restart. This preview explicitly
+requires a live trusted same-session approval/evidence chain. No real Agent,
+tool, model, private data, or filesystem artifact access.

@@ -21,11 +21,11 @@ precede local text-result publication. Replay never creates a new worker.
 A timeout or unverified protocol can retain an unknown slot across restarts.
 There is deliberately no operator override to declare old work absent.
 
-One synchronous host serializes catalog and dispatch; there is not yet DAG
-scheduling or a configurable team, concurrent GUI cancellation, persistent
-catalog approvals, approved cross-member artifact handoff or full multi-agent
-workflow. The synthetic local JSON result is not a contract-approved handoff
-and cannot authorize downstream work. It is separate from the ledger; a crash
+One synchronous host serializes catalog and dispatch. The fixed two-node
+producer/reviewer preview below has one explicit synthetic handoff; there is
+not yet a general DAG scheduler, configurable team, concurrent GUI cancellation,
+persistent catalog approvals, or full multi-agent workflow. A local JSON result
+alone is not a contract-approved handoff and cannot authorize downstream work. It is separate from the ledger; a crash
 between terminal CAS and file publication can leave a missing artifact (or a
 private pending file), not another dispatch. A completed process does not imply
 that an artifact is published. Power-loss durability and hostile same-user/FS
@@ -80,7 +80,9 @@ completed synthetic process returns an artifact receipt including
    may be explicitly reviewed at a greater attempt number. A completed job cannot be re-executed under another
 attempt number; a different intentional task needs a new job ID. A known
 capacity/admission refusal is checked before consuming the one-shot approval;
-no request receipt or state mutation is implied. Unknown attempts
+no request receipt or state mutation is implied. A full durable client ID
+registry refuses a new ID before consuming the review; use an existing client
+with genuinely fresh request sequences instead. Unknown attempts
    retain capacity and cannot be silently retried.
 4. End ownership with `{"op":"exit"}`.
 
@@ -110,3 +112,69 @@ receipt replay/restart, artifact file/hash/identity, second host rejection,
 retry after terminal failure, timeout and malformed unknown handling, and
 bounded line admission. These are synthetic tests only, not acceptance of
 real-provider operation or a full collaboration workbench.
+
+## Fixed two-node synthetic collaboration preview (Linux)
+
+Use a separate new directory, initialized with
+`awb-agent-runtime init-synthetic-dag NEW_DIR`; start it with the same
+`synthetic-session DIR` command. The marker and ledger bind the immutable
+fixed graph digest, both distinct role-specific connector descriptors and the
+trusted installed fixture digest. An existing single-task workspace remains
+single-task and is not silently promoted to a graph.
+
+Only two graph nodes exist. Job 1 is the producer (a fixed Worker member),
+with no dependencies or source inputs. Job 2 is a different Reviewer member
+and depends on job 1. The same bundled deterministic synthetic executable
+implements two separate typed connector routes, not two LLMs. The operator
+cannot override member identity, step, role, dependency, filesystem path,
+instructions, arguments, or connector.
+
+1. Review job 1 at attempt 1 with scenario `success` (or the fixed
+   `review_fail` test scenario, which produces a mismatched synthetic marker).
+   Explicitly return the exact work approval via `execute`, with fresh
+   consecutive request sequences. `failed`, `timeout`, and `malformed`
+   scenarios exercise failure/unknown; they cannot create a handoff.
+2. If the producer is durably Completed and the exact synthetic declaration
+   matches the verified output bytes, its local result is atomically published
+   and the response includes a `handoff_offer`: logical name `result.txt`,
+   exact producer identity and launch/event digests, its tiny synthetic text
+   preview, content size/hash, deterministic local JSON wrapper path and
+   file hash, approved reviewer identity, and `approval_sha256`.
+   The offer alone grants nothing. Explicitly send
+   `{"op":"approve_handoff","approval_sha256":"<exact handoff offer hash>"}`.
+   This approval is **session-only**, never a durable mutation receipt.
+   Only the genuine current-session completion report and validated immutable
+   artifact can establish the catalog's approved handoff. A duplicate exact
+   approval response is a session replay, not a launch.
+3. Review job 2 with `scenario:"success"`, then explicitly approve its own
+   returned hash using new request keys in `execute`. Its role, dependency,
+   identity and handoff are derived from the fixed approved graph. The host
+   checks the bounded local artifact wrapper/hash/producer event before the
+   handoff approval, reviewer work review, and immediately before reviewer
+   reservation. The ledger atomically binds the exact Completed predecessor
+   and artifact metadata to the reviewer reservation; the sealed catalog
+   approval is rechecked at activation/begin. Missing, altered, symlinked,
+   stale or unapproved producer result, Wrong-role/route, failed/Unknown
+   predecessor, and wrong approval hash never authorize a reviewer spawn.
+4. A reviewer execution that safely completes has a typed `review_verdict`
+   of `pass` or `fail`, tied to the exact producer artifact and dispatch,
+   with a reason (`expected_marker` or `marker_mismatch`). A negative
+   review verdict is a successfully executed review with a negative finding,
+   not a transport/process failure. This is a fixed synthetic predicate, not
+   substantive AI evaluation or authority for external actions. The local
+   reviewer result wrapper contains the typed verdict; it is not another
+   declared handoff.
+5. A completed node never reruns under a higher attempt number. A terminal
+   failed producer can be explicitly reviewed at a new attempt; Unknown
+   retains its slot. Review failures/unknown do not establish a verdict.
+
+The ledger and both result wrappers survive a restart, but the in-memory
+catalog, original completion receipt and user-approved handoff authority do
+**not**. Reopening recovers the exact graph and durable facts, does not start
+another subprocess, and deliberately does not reconstruct approval from disk,
+a digest, old result, or saved receipt. A previously completed producer with
+no live handoff authority cannot be silently rerun to unblock the reviewer.
+This is a narrow fixed-DAG milestone, not a complete persisted team editor,
+parallel scheduler, durable catalog, real Agent adapter, or Windows process
+backend. There is no automatic review, real tool invocation, or dispatch to
+an external model.

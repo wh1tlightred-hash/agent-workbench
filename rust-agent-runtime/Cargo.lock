@@ -85,6 +85,7 @@ dependencies = [
  "awb-durable-agent-ledger",
  "awb-owned-process",
  "ring",
+ "serde",
  "serde_json",
 ]
 

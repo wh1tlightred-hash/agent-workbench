@@ -1,7 +1,9 @@
 use agent_workbench::host_lock::HostOwnership;
-use awb_agent_contract::sha256;
+use awb_agent_contract::{FixedReviewGraph, sha256};
 use awb_durable_agent_ledger::{Ledger, Limits, RouteGrant};
-use awb_synthetic_agent_cli::{descriptor, fixture_digest};
+use awb_synthetic_agent_cli::{
+    artifact_worker_descriptor, descriptor, fixture_digest, reviewer_descriptor,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt,
@@ -10,6 +12,12 @@ use std::{
     path::{Path, PathBuf},
 };
 pub(crate) const FORMAT: &str = "awb-synthetic-runtime-v1";
+const DAG_FORMAT: &str = "awb-synthetic-dag-v1";
+pub(crate) const PROJECT: &str = "synthetic-project";
+pub(crate) const GOAL: &str = "synthetic-goal";
+pub(crate) const RUN: &str = "synthetic-run";
+pub(crate) const WORKER_MEMBER: &str = "synthetic-producer";
+pub(crate) const REVIEWER_MEMBER: &str = "synthetic-reviewer";
 const MARKER: &str = "workspace.json";
 const LEDGER: &str = "ledger.sqlite";
 const WORKDIR: &str = "fixture-workdir";
@@ -39,6 +47,8 @@ pub struct Marker {
     pub workspace_id: String,
     pub fixture_sha256: String,
     pub connector_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph_sha256: Option<String>,
 }
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use fmt::Write;
@@ -82,7 +92,7 @@ fn plain(path: &Path, dir: bool) -> Result<(), WorkspaceError> {
 // Private synthetic workspace data must remain owned by the current effective
 // user and inaccessible to group/other. This is an additional open-time
 // defense, not a filesystem sandbox or guarantee against a hostile same UID.
-fn private_owned(path: &Path, dir: bool) -> Result<(), WorkspaceError> {
+pub(crate) fn private_owned(path: &Path, dir: bool) -> Result<(), WorkspaceError> {
     plain(path, dir)?;
     #[cfg(target_os = "linux")]
     {
@@ -153,10 +163,33 @@ pub(crate) fn fixed_fixture() -> Result<(PathBuf, [u8; 32]), WorkspaceError> {
     let digest = fixture_digest(&fixture).map_err(|_| WorkspaceError::Fixture)?;
     Ok((fixture, digest))
 }
-fn connector_hash() -> Result<String, WorkspaceError> {
-    Ok(sha256(
-        &serde_json::to_vec(&descriptor()).map_err(|_| WorkspaceError::Storage)?,
-    ))
+fn connector_hash(dag: bool) -> Result<String, WorkspaceError> {
+    let bytes = if dag {
+        serde_json::to_vec(&(artifact_worker_descriptor(), reviewer_descriptor()))
+    } else {
+        serde_json::to_vec(&descriptor())
+    }
+    .map_err(|_| WorkspaceError::Storage)?;
+    Ok(sha256(&bytes))
+}
+fn graph_for(workspace_id: &str, fixture_sha256: &str) -> Result<FixedReviewGraph, WorkspaceError> {
+    FixedReviewGraph::new(
+        workspace_id,
+        PROJECT,
+        GOAL,
+        RUN,
+        WORKER_MEMBER,
+        REVIEWER_MEMBER,
+        artifact_worker_descriptor(),
+        reviewer_descriptor(),
+        fixture_sha256,
+    )
+    .map_err(|_| WorkspaceError::InvalidMarker)
+}
+fn graph_hash(graph: Option<&FixedReviewGraph>) -> Result<Option<String>, WorkspaceError> {
+    graph
+        .map(|g| g.digest().map_err(|_| WorkspaceError::InvalidMarker))
+        .transpose()
 }
 fn write_marker(root: &Path, marker: &Marker) -> Result<(), WorkspaceError> {
     let mut options = OpenOptions::new();
@@ -177,15 +210,35 @@ fn write_marker(root: &Path, marker: &Marker) -> Result<(), WorkspaceError> {
 /// Explicitly creates a NEW private synthetic workspace. A partial directory
 /// or existing file is never deleted/adopted: choose a fresh path on failure.
 pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
+    initialize_with_mode(root, false)
+}
+/// Create a separate workspace with the one fixed two-node collaboration graph.
+/// No task list, roles, executable, input path, or external connector may be supplied.
+pub fn initialize_dag(root: &Path) -> Result<Marker, WorkspaceError> {
+    initialize_with_mode(root, true)
+}
+fn initialize_with_mode(root: &Path, dag: bool) -> Result<Marker, WorkspaceError> {
     if !cfg!(target_os = "linux") {
         return Err(WorkspaceError::UnsupportedPlatform);
     }
     let (_, digest) = fixed_fixture()?;
+    let workspace_id = random_id()?;
+    let fixture_sha256 = hex(&digest);
+    let graph = if dag {
+        Some(graph_for(&workspace_id, &fixture_sha256)?)
+    } else {
+        None
+    };
     let marker = Marker {
-        format: FORMAT.into(),
-        workspace_id: random_id()?,
-        fixture_sha256: hex(&digest),
-        connector_sha256: connector_hash()?,
+        format: if dag {
+            DAG_FORMAT.into()
+        } else {
+            FORMAT.into()
+        },
+        workspace_id,
+        fixture_sha256,
+        connector_sha256: connector_hash(dag)?,
+        graph_sha256: graph_hash(graph.as_ref())?,
     };
     create_private_dir(root)?;
     let root = root
@@ -195,17 +248,27 @@ pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
     create_private_dir(&root.join(ARTIFACTS))?;
     let lock = HostOwnership::acquire(root.join(LEDGER)).map_err(|_| WorkspaceError::Ownership)?;
     private_ledger_paths(&root, false)?;
-    let grant =
-        RouteGrant::synthetic(&descriptor(), 1).map_err(|_| WorkspaceError::InvalidMarker)?;
-    let ledger = Ledger::create(
-        lock.db_path(),
-        &marker.workspace_id,
-        Limits {
-            per_project: 2,
-            global: 2,
-        },
-        vec![grant],
-    )
+    let limits = Limits {
+        per_project: 2,
+        global: 2,
+    };
+    let ledger = if let Some(plan) = graph {
+        let worker = RouteGrant::synthetic(&artifact_worker_descriptor(), 1)
+            .map_err(|_| WorkspaceError::InvalidMarker)?;
+        let reviewer = RouteGrant::synthetic(&reviewer_descriptor(), 1)
+            .map_err(|_| WorkspaceError::InvalidMarker)?;
+        Ledger::create_with_plan(
+            lock.db_path(),
+            &marker.workspace_id,
+            limits,
+            vec![worker, reviewer],
+            plan,
+        )
+    } else {
+        let grant =
+            RouteGrant::synthetic(&descriptor(), 1).map_err(|_| WorkspaceError::InvalidMarker)?;
+        Ledger::create(lock.db_path(), &marker.workspace_id, limits, vec![grant])
+    }
     .map_err(|_| WorkspaceError::Storage)?;
     private_ledger_paths(&root, true)?;
     write_marker(&root, &marker)?;
@@ -216,6 +279,7 @@ pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
 }
 pub(crate) struct OpenWorkspace {
     pub marker: Marker,
+    pub graph: Option<FixedReviewGraph>,
     pub fixture: PathBuf,
     pub fingerprint: [u8; 32],
     pub workdir: PathBuf,
@@ -244,11 +308,23 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     }
     let marker: Marker =
         serde_json::from_slice(&bytes).map_err(|_| WorkspaceError::InvalidMarker)?;
-    if marker.format != FORMAT
-        || !valid_hex(&marker.workspace_id, 32)
+    let dag = match marker.format.as_str() {
+        FORMAT => false,
+        DAG_FORMAT => true,
+        _ => return Err(WorkspaceError::InvalidMarker),
+    };
+    if !valid_hex(&marker.workspace_id, 32)
         || !valid_hex(&marker.fixture_sha256, 64)
-        || marker.connector_sha256 != connector_hash()?
+        || marker.connector_sha256 != connector_hash(dag)?
     {
+        return Err(WorkspaceError::InvalidMarker);
+    }
+    let graph = if dag {
+        Some(graph_for(&marker.workspace_id, &marker.fixture_sha256)?)
+    } else {
+        None
+    };
+    if marker.graph_sha256 != graph_hash(graph.as_ref())? {
         return Err(WorkspaceError::InvalidMarker);
     }
     let (fixture, fingerprint) = fixed_fixture()?;
@@ -273,10 +349,12 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     // Reject a widened lock/sidecar before opening/recovery. The cooperating
     // owner lock also prevents another live host from changing the ledger.
     private_ledger_paths(&root, true)?;
-    let ledger = Ledger::recover(ownership.db_path(), &marker.workspace_id)
-        .map_err(|_| WorkspaceError::Storage)?;
+    let ledger =
+        Ledger::recover_with_plan(ownership.db_path(), &marker.workspace_id, graph.as_ref())
+            .map_err(|_| WorkspaceError::Storage)?;
     Ok(OpenWorkspace {
         marker,
+        graph,
         fixture,
         fingerprint,
         workdir,

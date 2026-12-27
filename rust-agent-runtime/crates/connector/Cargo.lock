@@ -51,6 +51,7 @@ dependencies = [
  "awb-owned-process",
  "getrandom 0.4.4",
  "ring",
+ "serde",
  "serde_json",
 ]
 

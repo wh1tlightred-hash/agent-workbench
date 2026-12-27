@@ -36,3 +36,15 @@ reopen after rollover. The abrupt test process never launches an Agent even
 when `running_state_committed` is true; recovery keeps Unknown and its slot.
 Old field names are accepted only when reading old rows. This is not process
 spawn evidence or Windows process validation.
+
+## Fixed two-task graph candidate, stage 2
+Linux Rust/Cargo 1.101.0, locked offline; 1 unit + 19 prior durability +
+5 fixed-DAG integration tests = 25 PASS. Strict Clippy `--all-targets --
+-D warnings` and fmt check PASS. The new tests simulate accepted event lines
+only: no actual Agent process. Evidence includes pre-completion rejection,
+three independently constructed but wrong producer proofs (dispatch, event,
+work/launch), exact durable predecessor and declaration matching, replay
+without a second permit, wrong descriptor/plan before any mutation,
+metadata-only recovery without rehydrated handoff authority, blocked missing
+producer declaration (Unknown/slot retained), and six corrupted retained
+predecessor cases (event, phase, order, declaration hash/size/missing).

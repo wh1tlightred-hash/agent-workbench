@@ -4,9 +4,9 @@
 //! not precisely-once external effects.
 #![forbid(unsafe_code)]
 use awb_agent_contract::{
-    AttemptScope, ConnectorDescriptor, ConnectorMode, DispatchIdentity, EventGate, FailureReason,
-    LaunchSpec, Outcome, ProcessObservation, ReviewCatalog, RunReport, UnknownReason, WireEnvelope,
-    sha256,
+    ArtifactRef, AttemptScope, ConnectorDescriptor, ConnectorMode, DispatchIdentity, EventGate,
+    FailureReason, FixedReviewGraph, LaunchSpec, Outcome, ProcessObservation, ReviewCatalog,
+    RunReport, UnknownReason, WireEnvelope, sha256,
 };
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,7 @@ pub enum Error {
     Authorization,
     DuplicateAttempt,
     Capacity,
+    Dependency,
     InvalidTransition,
     ConflictingRequest,
     ExpiredRequest,
@@ -150,6 +151,65 @@ impl RouteGrant {
         self.route.valid() && hex(&self.descriptor_sha256, 64) && self.generation > 0
     }
 }
+/// Immutable, bounded fixed two-task graph. An admitted plan is metadata,
+/// never a launch authorization; it pins the exact fixture and both routes.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredPlan {
+    graph: FixedReviewGraph,
+    plan_sha256: String,
+}
+impl StoredPlan {
+    fn new(graph: FixedReviewGraph) -> Result<Self> {
+        graph.validate().map_err(|_| Error::Dependency)?;
+        let plan_sha256 = graph.digest().map_err(|_| Error::Dependency)?;
+        Ok(Self { graph, plan_sha256 })
+    }
+    fn descriptor(&self, job_id: u32) -> Result<&ConnectorDescriptor> {
+        match job_id {
+            1 => Ok(self.graph.worker_descriptor()),
+            2 => Ok(self.graph.reviewer_descriptor()),
+            _ => Err(Error::Dependency),
+        }
+    }
+    fn valid(&self, workspace: &str, grants: &[RouteGrant]) -> bool {
+        if self.graph.validate().is_err()
+            || !self.graph.digest().is_ok_and(|h| h == self.plan_sha256)
+            || !self
+                .graph
+                .task_scope(1, 1)
+                .is_ok_and(|s| s.workspace_epoch == workspace)
+        {
+            return false;
+        }
+        let descriptors = [
+            self.graph.worker_descriptor(),
+            self.graph.reviewer_descriptor(),
+        ];
+        // Every route in the planned workspace is pinned to one of the
+        // graph's two reviewed descriptors. Revoked grants remain historical.
+        descriptors.iter().all(|c| {
+            hash(*c).is_ok_and(|h| {
+                grants
+                    .iter()
+                    .any(|g| g.route == RouteKey::from_connector(c) && g.descriptor_sha256 == h)
+            })
+        }) && grants.iter().all(|g| {
+            descriptors.iter().any(|c| {
+                RouteKey::from_connector(c) == g.route
+                    && hash(*c).is_ok_and(|h| h == g.descriptor_sha256)
+            })
+        })
+    }
+}
+/// Persisted dependency evidence. Contains no raw selected text and cannot
+/// recreate a catalog handoff grant, WorkOrder, LaunchSpec or permit.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphBinding {
+    plan_sha256: String,
+    predecessor: Option<ArtifactRef>,
+}
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
@@ -158,10 +218,12 @@ struct Binding {
     route: RouteKey,
     descriptor_sha256: String,
     grant_generation: u64,
+    // Omit absent fields to preserve exact legacy request digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    graph: Option<GraphBinding>,
 }
 impl Binding {
-    fn from_spec(spec: &LaunchSpec, generation: u64) -> Result<Self> {
-        let envelope = spec.envelope();
+    fn from_envelope(envelope: &WireEnvelope, generation: u64) -> Result<Self> {
         envelope.validate().map_err(|_| Error::Authorization)?;
         if !matches!(
             envelope.connector.capabilities.mode,
@@ -176,6 +238,7 @@ impl Binding {
             route: RouteKey::from_connector(&envelope.connector),
             descriptor_sha256: hash(&envelope.connector)?,
             grant_generation: generation,
+            graph: None,
         })
     }
     fn valid(&self, workspace: &str) -> bool {
@@ -232,6 +295,28 @@ impl Phase {
         !matches!(self, Self::Terminal { .. })
     }
 }
+/// A producer's exact artifact declaration committed with its terminal event
+/// proof. This is metadata, not the file/body or permission to reconstruct it.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtifactDeclaration {
+    name: String,
+    bytes: u64,
+    sha256: String,
+}
+impl ArtifactDeclaration {
+    fn valid(&self, descriptor: &ConnectorDescriptor) -> bool {
+        self.name == "result.txt"
+            && self.bytes > 0
+            && self.bytes <= u64::from(descriptor.capabilities.max_output_bytes)
+            && hex(&self.sha256, 64)
+    }
+    fn matches(&self, reference: &ArtifactRef) -> bool {
+        self.name == reference.key.name
+            && self.bytes == reference.bytes
+            && self.sha256 == reference.sha256
+    }
+}
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRecord {
@@ -244,6 +329,8 @@ pub struct RunRecord {
     #[serde(alias = "running_observed")]
     running_state_committed: bool,
     event_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_declaration: Option<ArtifactDeclaration>,
 }
 impl fmt::Debug for RunRecord {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -264,6 +351,19 @@ impl RunRecord {
     }
     pub fn launch_committed(&self) -> bool {
         self.launch_committed
+    }
+    /// Durable edge evidence only; not a recovered handoff grant.
+    pub fn predecessor(&self) -> Option<&ArtifactRef> {
+        self.binding.graph.as_ref()?.predecessor.as_ref()
+    }
+    pub fn graph_sha256(&self) -> Option<&str> {
+        self.binding.graph.as_ref().map(|g| g.plan_sha256.as_str())
+    }
+    /// Exact terminal producer declaration, not the underlying bytes.
+    pub fn artifact_declaration(&self) -> Option<(&str, u64, &str)> {
+        self.artifact_declaration
+            .as_ref()
+            .map(|d| (d.name.as_str(), d.bytes, d.sha256.as_str()))
     }
     /// The pre-spawn Running state was durably committed; NOT evidence of
     /// child creation, natural exit, or any external effect.
@@ -398,6 +498,8 @@ struct Snapshot {
     limits: Limits,
     owner_epoch: u64,
     grants: Vec<RouteGrant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<StoredPlan>,
     runs: Vec<RunRecord>,
     // No run or high-water eviction; capacity exhaustion is explicit.
     clients: Vec<ClientHighWater>,
@@ -448,6 +550,102 @@ impl Snapshot {
                 && g.descriptor_sha256 == b.descriptor_sha256
                 && g.generation == b.grant_generation
         })
+    }
+    fn graph_scope(&self, scope: &AttemptScope) -> Result<()> {
+        if let Some(plan) = &self.plan {
+            if !plan
+                .graph
+                .task_scope(scope.job_id, scope.attempt)
+                .is_ok_and(|s| s == *scope)
+            {
+                return Err(Error::Dependency);
+            }
+        }
+        Ok(())
+    }
+    fn bind_envelope(&self, envelope: &WireEnvelope, generation: u64) -> Result<Binding> {
+        let mut binding = Binding::from_envelope(envelope, generation)?;
+        if let Some(plan) = &self.plan {
+            plan.graph
+                .validate_envelope(envelope)
+                .map_err(|_| Error::Dependency)?;
+            binding.graph = Some(GraphBinding {
+                plan_sha256: plan.plan_sha256.clone(),
+                predecessor: envelope.work.handoffs.first().map(|h| h.reference.clone()),
+            });
+        }
+        self.check_graph_binding(&binding, &self.runs)?;
+        Ok(binding)
+    }
+    // `earlier` is the retained causal prefix during snapshot validation,
+    // and the whole current run list when checking a new sealed reservation.
+    fn check_graph_binding(&self, binding: &Binding, earlier: &[RunRecord]) -> Result<()> {
+        let (plan, edge) = match (&self.plan, &binding.graph) {
+            (None, None) => return Ok(()),
+            (Some(plan), Some(edge)) => (plan, edge),
+            _ => return Err(Error::Dependency),
+        };
+        let scope = binding.identity.scope();
+        self.graph_scope(&scope)?;
+        let descriptor = plan.descriptor(scope.job_id)?;
+        if edge.plan_sha256 != plan.plan_sha256
+            || binding.route != RouteKey::from_connector(descriptor)
+            || binding.descriptor_sha256 != hash(descriptor)?
+        {
+            return Err(Error::Dependency);
+        }
+        match (scope.job_id, &edge.predecessor) {
+            (1, None) => Ok(()),
+            (2, Some(reference)) => {
+                plan.graph
+                    .validate_handoff_reference(reference)
+                    .map_err(|_| Error::Dependency)?;
+                let identity = reference
+                    .producer_identity()
+                    .map_err(|_| Error::Dependency)?;
+                let run = earlier
+                    .iter()
+                    .find(|r| r.identity() == &identity)
+                    .ok_or(Error::Dependency)?;
+                if run.phase
+                    != (Phase::Terminal {
+                        outcome: Terminal::Completed,
+                    })
+                    || run.binding.launch_sha256 != reference.producer_launch_sha256
+                    || run.event_sha256() != Some(reference.producer_event_sha256.as_str())
+                    || run.graph_sha256() != Some(plan.plan_sha256.as_str())
+                    || !run
+                        .artifact_declaration
+                        .as_ref()
+                        .is_some_and(|d| d.matches(reference))
+                {
+                    return Err(Error::Dependency);
+                }
+                Ok(())
+            }
+            _ => Err(Error::Dependency),
+        }
+    }
+    fn valid_artifact_declaration(&self, run: &RunRecord) -> bool {
+        match (&self.plan, &run.artifact_declaration) {
+            (Some(plan), Some(declaration)) => {
+                run.identity().job_id == 1
+                    && run.phase
+                        == (Phase::Terminal {
+                            outcome: Terminal::Completed,
+                        })
+                    && declaration.valid(plan.graph.worker_descriptor())
+            }
+            (Some(_), None) => {
+                run.identity().job_id != 1
+                    || run.phase
+                        != (Phase::Terminal {
+                            outcome: Terminal::Completed,
+                        })
+            }
+            (None, None) => true,
+            (None, Some(_)) => false,
+        }
     }
     fn active(&self, project: Option<&str>) -> usize {
         self.runs
@@ -505,12 +703,23 @@ impl Snapshot {
                 return Err(Error::CorruptStore);
             }
         }
+        if self
+            .plan
+            .as_ref()
+            .is_some_and(|p| !p.valid(&self.workspace, &self.grants))
+        {
+            return Err(Error::CorruptStore);
+        }
         let mut ids = BTreeSet::new();
-        let mut tasks: BTreeMap<TaskKey, (u32, bool)> = BTreeMap::new();
+        let mut tasks: BTreeMap<TaskKey, (u32, bool, bool)> = BTreeMap::new();
         let mut projects = BTreeMap::<String, usize>::new();
-        for r in &self.runs {
+        for (index, r) in self.runs.iter().enumerate() {
             let d = r.identity();
-            if !r.valid(&self.workspace, self.owner_epoch)
+            if self
+                .check_graph_binding(&r.binding, &self.runs[..index])
+                .is_err()
+                || !self.valid_artifact_declaration(r)
+                || !r.valid(&self.workspace, self.owner_epoch)
                 || !ids.insert(d.dispatch_id.clone())
                 || !self.grants.iter().any(|g| {
                     g.route == r.binding.route
@@ -521,8 +730,16 @@ impl Snapshot {
                 return Err(Error::CorruptStore);
             }
             let k = TaskKey::from_identity(d);
-            if let Some((prev, active)) = tasks.insert(k, (d.attempt, r.phase.holds_slot())) {
-                if prev >= d.attempt || active {
+            let completed = r.phase
+                == (Phase::Terminal {
+                    outcome: Terminal::Completed,
+                });
+            if let Some((prev, active, was_completed)) =
+                tasks.insert(k, (d.attempt, r.phase.holds_slot(), completed))
+            {
+                // Old unplanned snapshots may predate the Completed retry
+                // restriction. New immutable plans have no such legacy rows.
+                if prev >= d.attempt || active || self.plan.is_some() && was_completed {
                     return Err(Error::CorruptStore);
                 }
             }
@@ -653,15 +870,27 @@ impl Snapshot {
                 return Err(Error::CorruptStore);
             }
         }
-        if self.receipts.len() < MAX_RECEIPTS
-            && self.runs.iter().any(|run| {
-                let actions = dispatch_history
-                    .get(run.identity().dispatch_id.as_str())
-                    .copied()
-                    .unwrap_or(0);
-                actions & 1 == 0 || (actions & 2 != 0) != run.launch_committed
-            })
-        {
+        let complete_history = self.receipts.len() < MAX_RECEIPTS;
+        if self.runs.iter().any(|run| {
+            let actions = dispatch_history
+                .get(run.identity().dispatch_id.as_str())
+                .copied()
+                .unwrap_or(0);
+            // Rotation removes only an oldest prefix. If Reserve remains,
+            // every later committed Activate must remain too. An abandoned
+            // unknown always has a later explicit Reconcile receipt; it can
+            // be absent only if this dispatch's whole preceding history was
+            // evicted. Do not require an older prefix for a valid tail.
+            (complete_history && (actions & 1 == 0 || (actions & 2 != 0) != run.launch_committed))
+                || (actions & 1 != 0 && run.launch_committed && actions & 2 == 0)
+                || (matches!(
+                    run.phase,
+                    Phase::Terminal {
+                        outcome: Terminal::AbandonedUnknown { .. }
+                    }
+                ) && (complete_history || actions != 0)
+                    && actions & 16 == 0)
+        }) {
             return Err(Error::CorruptStore);
         }
         if (self.receipts.len() < MAX_RECEIPTS && seen.len() != self.clients.len())
@@ -736,6 +965,10 @@ pub struct LedgerView<'a> {
     pub active_slots: usize,
     pub dispatch_commits: usize,
     pub runs: &'a [RunRecord],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<&'a FixedReviewGraph>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_sha256: Option<&'a str>,
 }
 
 pub struct Ledger {
@@ -751,6 +984,30 @@ impl Ledger {
         limits: Limits,
         grants: Vec<RouteGrant>,
     ) -> Result<Self> {
+        Self::create_inner(path, workspace, limits, grants, None)
+    }
+    pub fn create_with_plan(
+        path: &Path,
+        workspace: &str,
+        limits: Limits,
+        grants: Vec<RouteGrant>,
+        plan: FixedReviewGraph,
+    ) -> Result<Self> {
+        Self::create_inner(
+            path,
+            workspace,
+            limits,
+            grants,
+            Some(StoredPlan::new(plan)?),
+        )
+    }
+    fn create_inner(
+        path: &Path,
+        workspace: &str,
+        limits: Limits,
+        grants: Vec<RouteGrant>,
+        plan: Option<StoredPlan>,
+    ) -> Result<Self> {
         limits.validate()?;
         if !hex(workspace, 32)
             || grants.is_empty()
@@ -763,6 +1020,7 @@ impl Ledger {
             limits,
             owner_epoch: 1,
             grants,
+            plan,
             runs: vec![],
             clients: Vec::new(),
             receipts: vec![],
@@ -780,10 +1038,25 @@ impl Ledger {
     /// Explicit startup recovery for a dedicated synthetic fixture. A real
     /// host must hold an OS owner lock before invoking such a recovery.
     pub fn recover(path: &Path, workspace: &str) -> Result<Self> {
+        Self::recover_with_plan(path, workspace, None)
+    }
+    /// Verify the caller's expected immutable graph against persisted data
+    /// BEFORE recovery changes owner epoch/phase. Never create authority from
+    /// the stored graph alone, or silently adopt a mismatched/absent plan.
+    pub fn recover_with_plan(
+        path: &Path,
+        workspace: &str,
+        expected_plan: Option<&FixedReviewGraph>,
+    ) -> Result<Self> {
         let mut store = Store::open(path)?;
         let (revision, s) = store.load()?;
         if s.workspace != workspace {
             return Err(Error::Scope);
+        }
+        if expected_plan != s.plan.as_ref().map(|p| &p.graph)
+            || expected_plan.is_some_and(|p| p.validate().is_err())
+        {
+            return Err(Error::Dependency);
         }
         let s = s.recovered()?;
         let revision = store.save(Some(revision), &s)?;
@@ -804,6 +1077,8 @@ impl Ledger {
             active_slots: self.active_slots(None),
             dispatch_commits: self.dispatch_commits(),
             runs: &self.s.runs,
+            plan: self.s.plan.as_ref().map(|p| &p.graph),
+            plan_sha256: self.s.plan.as_ref().map(|p| p.plan_sha256.as_str()),
         })
     }
     pub fn revision(&self) -> i64 {
@@ -849,6 +1124,36 @@ impl Ledger {
             Lookup::Expired => ReceiptStatus::Expired,
             Lookup::Found(r) => ReceiptStatus::Applied(r.view(true)),
         })
+    }
+    /// Non-mutating preflight for a serial coordinator's paired reserve and
+    /// activate keys. Unlike read-only receipt lookup, Unknown does not imply
+    /// a new client can be admitted: the permanent high-water table is bounded.
+    /// Call before consuming a review. Actual mutations independently enforce
+    /// the same request identity/client capacity and durable CAS predicates.
+    pub fn check_request_keys_available(
+        &self,
+        reserve: &RequestKey,
+        activate: &RequestKey,
+    ) -> Result<()> {
+        if !reserve.valid()
+            || !activate.valid()
+            || reserve.client != activate.client
+            || reserve.seq.checked_add(1) != Some(activate.seq)
+        {
+            return Err(Error::Invalid);
+        }
+        self.current()?;
+        for key in [reserve, activate] {
+            match self.s.lookup(key) {
+                Lookup::Unknown => {}
+                Lookup::Expired => return Err(Error::ExpiredRequest),
+                Lookup::Found(_) => return Err(Error::ConflictingRequest),
+            }
+        }
+        if self.s.client_index(&reserve.client).is_err() && self.s.clients.len() >= MAX_CLIENTS {
+            return Err(Error::Limit);
+        }
+        Ok(())
     }
     fn replay(&self, key: &RequestKey, action: Action, digest: &str) -> Result<Option<Receipt>> {
         if !key.valid() {
@@ -897,6 +1202,19 @@ impl Ledger {
         if scope.validate().is_err() || scope.workspace_epoch != self.s.workspace {
             return Err(Error::Scope);
         }
+        self.s.graph_scope(scope)?;
+        if self.s.plan.is_some()
+            && scope.job_id == 2
+            && !self.s.runs.iter().any(|r| {
+                r.identity().job_id == 1
+                    && r.phase
+                        == (Phase::Terminal {
+                            outcome: Terminal::Completed,
+                        })
+            })
+        {
+            return Err(Error::Dependency);
+        }
         if self.s.runs.len() >= MAX_RUNS {
             return Err(Error::Limit);
         }
@@ -925,7 +1243,7 @@ impl Ledger {
         spec: LaunchSpec,
         generation: u64,
     ) -> Result<Reservation> {
-        let binding = Binding::from_spec(&spec, generation)?;
+        let binding = self.s.bind_envelope(spec.envelope(), generation)?;
         let digest = hash(&binding)?;
         if let Some(receipt) = self.replay(&key, Action::Reserve, &digest)? {
             return Ok(Reservation {
@@ -958,6 +1276,7 @@ impl Ledger {
             launch_committed: false,
             running_state_committed: false,
             event_sha256: None,
+            artifact_declaration: None,
         });
         let receipt = Self::record(
             &mut next,
@@ -1007,7 +1326,7 @@ impl Ledger {
         let (envelope, gate) = catalog
             .start_synthetic(spec, &b.identity.scope())
             .map_err(|_| Error::Authorization)?;
-        if envelope.identity != b.identity || envelope.launch_sha256 != b.launch_sha256 {
+        if self.s.bind_envelope(&envelope, b.grant_generation)? != *b {
             return Err(Error::Authorization);
         }
         let mut next = self.s.clone();
@@ -1049,6 +1368,7 @@ impl Ledger {
             return Err(Error::StaleWorker);
         }
         if !self.s.grant_live(b)
+            || self.s.bind_envelope(&permit.envelope, b.grant_generation)? != *b
             || catalog
                 .revalidate_started(&permit.gate, &permit.envelope)
                 .is_err()
@@ -1192,11 +1512,39 @@ impl Ledger {
         let stopping = r.phase == Phase::Stopping;
         let report = worker.gate.finish(observation);
         let outcome = report.outcome();
+        use fmt::Write;
+        let mut digest = String::with_capacity(64);
+        for x in worker.event_hash.finish().as_ref() {
+            write!(digest, "{x:02x}").expect("string");
+        }
+        // Contract and durable worker hash the same accepted raw event lines.
+        // A completion token must bind the exact identity, launch and event
+        // digest, not merely an Outcome::Completed claim.
+        let exact_completion = report.completion().filter(|proof| {
+            proof.identity() == &b.identity
+                && proof.launch_sha256() == b.launch_sha256
+                && proof.event_sha256() == digest
+        });
+        let planned_producer = self.s.plan.as_ref().filter(|_| b.identity.job_id == 1);
+        let declaration = planned_producer.and_then(|plan| {
+            let (bytes, sha256) = exact_completion?.artifact_declaration("result.txt")?;
+            let d = ArtifactDeclaration {
+                name: "result.txt".into(),
+                bytes,
+                sha256: sha256.into(),
+            };
+            d.valid(plan.graph.worker_descriptor()).then_some(d)
+        });
+        let valid_completion =
+            exact_completion.is_some() && (planned_producer.is_none() || declaration.is_some());
         let mut next = self.s.clone();
         let r = next.run_mut(&b.identity.dispatch_id)?;
         r.phase = match outcome {
-            Outcome::Completed if !stopping => Phase::Terminal {
+            Outcome::Completed if !stopping && valid_completion => Phase::Terminal {
                 outcome: Terminal::Completed,
+            },
+            Outcome::Completed if !stopping => Phase::Unknown {
+                reason: UnknownReason::ProtocolViolation,
             },
             Outcome::Failed { reason } if !stopping => Phase::Terminal {
                 outcome: Terminal::Failed { reason },
@@ -1217,12 +1565,10 @@ impl Ledger {
             }
         );
         if matches!(phase, Phase::Terminal { .. }) {
-            use fmt::Write;
-            let mut digest = String::with_capacity(64);
-            for x in worker.event_hash.finish().as_ref() {
-                write!(digest, "{x:02x}").expect("string");
-            }
             r.event_sha256 = Some(digest);
+        }
+        if publish {
+            r.artifact_declaration = declaration;
         }
         self.commit(next)?;
         Ok(Settlement {

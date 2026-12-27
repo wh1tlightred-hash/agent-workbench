@@ -7,7 +7,7 @@
 
 use awb_agent_contract::{
     AgentEvent, CapabilityManifest, ConnectorDescriptor, ConnectorMode, EventKind, MAX_PAYLOAD,
-    Outcome, OutputChannel, ProcessObservation, Sensitivity,
+    Outcome, OutputChannel, ProcessObservation, Sensitivity, sha256,
 };
 use awb_durable_agent_ledger::{
     Error as LedgerError, Ledger, Phase, Settlement, SyntheticWorker, Terminal,
@@ -27,6 +27,14 @@ use std::{
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
+};
+
+mod dag;
+use dag::expected_artifact_text;
+pub use dag::{
+    FixtureRoute, RESULT_ARTIFACT_NAME, REVIEW_FAIL_MARKER, ReviewReason, ReviewVerdict, Verdict,
+    VerifiedArtifactOutput, artifact_worker_descriptor, expected_review_verdict,
+    reviewer_descriptor, validate_fixture_envelope,
 };
 
 pub const MAX_STDOUT: usize = 128 * 1024;
@@ -181,14 +189,14 @@ impl SyntheticConnector {
         let mut run = ConnectorRun {
             worker,
             observation: ProcessObservation::Uncertain,
-            text: None,
+            output: None,
             error: None,
             spawned: false,
             lifecycle: ProcessLifecycle::default(),
         };
         let result = self.execute(&mut run, cancel);
         if let Err(error) = result {
-            run.text = None;
+            run.output = None;
             run.error = Some(error);
             run.observation = match error {
                 ConnectorError::Cancelled => ProcessObservation::Interrupted,
@@ -200,9 +208,7 @@ impl SyntheticConnector {
     }
     fn execute(&self, run: &mut ConnectorRun, cancel: &AtomicBool) -> Result<()> {
         let envelope = run.worker.envelope();
-        if envelope.connector != descriptor() {
-            return Err(ConnectorError::WrongDescriptor);
-        }
+        let route = validate_fixture_envelope(envelope)?;
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(u64::from(
                 envelope.connector.capabilities.timeout_ms,
@@ -238,8 +244,8 @@ impl SyntheticConnector {
         let result = supervise(&mut child, wire, deadline, cancel, &mut run.lifecycle);
         let (bytes, exit) = result?;
         check_signal(cancel, deadline)?;
-        match parse_events(&mut run.worker, &bytes) {
-            Ok(text) => run.text = Some(text),
+        match parse_events(&mut run.worker, &bytes, route) {
+            Ok(output) => run.output = Some(output),
             Err(error) => {
                 // Invalid framing/unsupported event must poison the already
                 // admitted gate even if it had previously seen a final event.
@@ -262,7 +268,7 @@ impl SyntheticConnector {
 pub struct ConnectorRun {
     worker: SyntheticWorker,
     observation: ProcessObservation,
-    text: Option<String>,
+    output: Option<ValidatedOutput>,
     error: Option<ConnectorError>,
     spawned: bool,
     lifecycle: ProcessLifecycle,
@@ -296,19 +302,19 @@ impl ConnectorRun {
         ledger: &mut Ledger,
     ) -> std::result::Result<ConnectorSettlement, LedgerError> {
         let outcome = ledger.finish(self.worker, self.observation)?;
-        let text = if outcome.phase
+        let output = if outcome.phase
             == (Phase::Terminal {
                 outcome: Terminal::Completed,
             })
             && outcome.report.is_some()
         {
-            self.text.filter(|text| !text.trim().is_empty())
+            self.output
         } else {
             None
         };
         Ok(ConnectorSettlement {
             settlement: outcome,
-            text,
+            output,
             error: self.error,
             spawned: self.spawned,
             lifecycle: self.lifecycle,
@@ -317,14 +323,24 @@ impl ConnectorRun {
 }
 pub struct ConnectorSettlement {
     pub settlement: Settlement,
-    text: Option<String>,
+    output: Option<ValidatedOutput>,
     error: Option<ConnectorError>,
     spawned: bool,
     lifecycle: ProcessLifecycle,
 }
 impl ConnectorSettlement {
     pub fn text(&self) -> Option<&str> {
-        self.text.as_deref()
+        self.output.as_ref()?.text.as_deref()
+    }
+    /// Exact bounded declaration and matching output bytes. Exists only
+    /// after successful ledger settlement and worker route validation.
+    pub fn declared_artifact(&self) -> Option<&VerifiedArtifactOutput> {
+        self.output.as_ref()?.artifact.as_ref()
+    }
+    /// Exact deterministic verdict after successful ledger settlement.
+    /// Raw review JSON is deliberately unavailable through text().
+    pub fn review_verdict(&self) -> Option<&ReviewVerdict> {
+        self.output.as_ref()?.review.as_ref()
     }
     pub fn process_spawned(&self) -> bool {
         self.spawned
@@ -360,7 +376,17 @@ fn check_signal(cancel: &AtomicBool, deadline: Instant) -> Result<()> {
         Ok(())
     }
 }
-fn parse_events(worker: &mut SyntheticWorker, bytes: &[u8]) -> Result<String> {
+#[derive(Default)]
+struct ValidatedOutput {
+    text: Option<String>,
+    artifact: Option<VerifiedArtifactOutput>,
+    review: Option<ReviewVerdict>,
+}
+fn parse_events(
+    worker: &mut SyntheticWorker,
+    bytes: &[u8],
+    route: FixtureRoute,
+) -> Result<ValidatedOutput> {
     if bytes.len() > MAX_STDOUT {
         return Err(ConnectorError::OutputLimit);
     }
@@ -373,24 +399,47 @@ fn parse_events(worker: &mut SyntheticWorker, bytes: &[u8]) -> Result<String> {
     let max = worker.envelope().connector.capabilities.max_output_bytes as usize;
     let mut text = String::new();
     let mut completed_final = false;
+    let mut declaration = None;
     for line in bytes[..bytes.len() - 1].split(|b| *b == b'\n') {
         if line.is_empty() || line.len() > MAX_LINE {
             return Err(ConnectorError::Protocol);
         }
         let event: AgentEvent =
             serde_json::from_slice(line).map_err(|_| ConnectorError::Protocol)?;
-        // Reject non-Agent channels and artifacts even if another route could
-        // allow them. The shared gate owns exact identity, sequence, all
-        // capability limits, terminal order and source/provenance bindings.
+        // Only this distinct worker route can declare one exact artifact;
+        // review/legacy routes have no artifact declaration capability.
+        // The shared gate owns identity, sequence, capability and ordering.
         match event.kind {
             EventKind::Output {
                 channel: OutputChannel::Agent,
                 text: delta,
             } => {
+                if declaration.is_some() {
+                    return Err(ConnectorError::Protocol);
+                }
                 if delta.len() > max.saturating_sub(text.len()) {
                     return Err(ConnectorError::OutputLimit);
                 }
                 text.push_str(&delta);
+            }
+            EventKind::Artifact {
+                name,
+                bytes,
+                sha256,
+            } if route == FixtureRoute::ArtifactWorker => {
+                if declaration.is_some()
+                    || name != RESULT_ARTIFACT_NAME
+                    || text.trim().is_empty()
+                    || bytes != text.len() as u64
+                    || sha256 != awb_agent_contract::sha256(text.as_bytes())
+                {
+                    return Err(ConnectorError::Protocol);
+                }
+                declaration = Some(VerifiedArtifactOutput {
+                    name,
+                    sha256,
+                    bytes,
+                });
             }
             EventKind::Output { .. } | EventKind::Artifact { .. } => {
                 return Err(ConnectorError::Protocol);
@@ -407,9 +456,44 @@ fn parse_events(worker: &mut SyntheticWorker, bytes: &[u8]) -> Result<String> {
     // Gate independently rejects missing or invalid final/meaningful output.
     // Never carry partial text beyond the process supervisor as evidence.
     if !completed_final {
-        text.clear();
+        return Ok(ValidatedOutput::default());
     }
-    Ok(text)
+    match route {
+        FixtureRoute::Legacy => Ok(ValidatedOutput {
+            text: Some(text).filter(|t| !t.trim().is_empty()),
+            ..ValidatedOutput::default()
+        }),
+        FixtureRoute::ArtifactWorker => {
+            if text != expected_artifact_text(&worker.envelope().work.instruction) {
+                return Err(ConnectorError::Protocol);
+            }
+            let artifact = declaration.ok_or(ConnectorError::Protocol)?;
+            // Recheck exact full payload after the terminal event.
+            if artifact.sha256 != sha256(text.as_bytes()) || artifact.bytes != text.len() as u64 {
+                return Err(ConnectorError::Protocol);
+            }
+            Ok(ValidatedOutput {
+                text: Some(text),
+                artifact: Some(artifact),
+                review: None,
+            })
+        }
+        FixtureRoute::Reviewer => {
+            let verdict: ReviewVerdict =
+                serde_json::from_str(&text).map_err(|_| ConnectorError::Protocol)?;
+            let expected = expected_review_verdict(worker.envelope())?;
+            if verdict != expected
+                || serde_json::to_string(&verdict).map_err(|_| ConnectorError::Protocol)? != text
+            {
+                return Err(ConnectorError::Protocol);
+            }
+            Ok(ValidatedOutput {
+                text: None,
+                artifact: None,
+                review: Some(verdict),
+            })
+        }
+    }
 }
 enum IoDone {
     Input(Result<()>),

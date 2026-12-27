@@ -960,3 +960,267 @@ fn consumed_attempt_cannot_be_presented_for_review_again() {
     other_run.run_id = "second-run".into();
     assert!(c.review_work_order(draft_for(&other_run)).is_ok());
 }
+
+fn graph_connector(name: &str, artifacts: u16) -> ConnectorDescriptor {
+    let mut d = connector(name, ConnectorMode::SyntheticProcess);
+    d.capabilities.max_sensitivity = Sensitivity::Public;
+    d.capabilities.max_artifacts = artifacts;
+    d
+}
+fn fixed_graph() -> FixedReviewGraph {
+    FixedReviewGraph::new(
+        EPOCH,
+        "p",
+        "g",
+        "run",
+        "alice",
+        "bob",
+        graph_connector("worker-route", 1),
+        graph_connector("reviewer-route", 0),
+        &sha256(b"synthetic fixture"),
+    )
+    .unwrap()
+}
+fn graph_draft(
+    s: &AttemptScope,
+    role: Role,
+    instruction: &str,
+    handoffs: Vec<ArtifactKey>,
+    depends: Vec<u32>,
+) -> WorkOrderDraft {
+    let mut d = draft(s, role, vec![], handoffs, depends);
+    d.instruction = instruction.into();
+    d
+}
+fn recompute_envelope(e: &mut WireEnvelope) {
+    e.identity.work_sha256 = sha256(&serde_json::to_vec(&e.work).unwrap());
+    e.launch_sha256 = sha256(&serde_json::to_vec(&(&e.identity, &e.connector, &e.work)).unwrap());
+}
+
+#[test]
+fn fixed_graph_is_immutable_strictly_decoded_and_acyclic_by_construction() {
+    let graph = fixed_graph();
+    let worker = graph.task_scope(WORKER_JOB, 1).unwrap();
+    let reviewer = graph.task_scope(REVIEWER_JOB, 1).unwrap();
+    assert_eq!(worker.member_id, "alice");
+    assert_eq!(worker.step, AgentStep::Work);
+    assert_eq!(reviewer.member_id, "bob");
+    assert_eq!(reviewer.step, AgentStep::Review);
+    assert!(graph.task_scope(0, 1).is_err());
+    assert!(graph.task_scope(3, 1).is_err());
+    assert!(graph.task_scope(REVIEWER_JOB, 0).is_err());
+
+    let encoded = serde_json::to_vec(&graph).unwrap();
+    let restored: FixedReviewGraph = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(graph, restored);
+    assert_eq!(graph.digest().unwrap(), restored.digest().unwrap());
+
+    // The fixed topology is not untrusted user graph input. An injected edge,
+    // cycle, invalid ID or role alias cannot get decoded into a graph.
+    let original: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    for (field, value) in [
+        ("depends", serde_json::json!([2, 1])),
+        ("reviewer_member", serde_json::json!("alice")),
+        ("reviewer_member", serde_json::json!("ALICE")),
+        ("run_id", serde_json::json!("../invalid")),
+        ("fixture_sha256", serde_json::json!("not-sha")),
+        ("format", serde_json::json!("other")),
+    ] {
+        let mut forged = original.clone();
+        forged[field] = value;
+        assert!(
+            serde_json::from_value::<FixedReviewGraph>(forged).is_err(),
+            "{field}"
+        );
+    }
+    let mut forged = original.clone();
+    forged["reviewer_descriptor"] = forged["worker_descriptor"].clone();
+    assert!(serde_json::from_value::<FixedReviewGraph>(forged).is_err());
+    let mut forged = original.clone();
+    forged["worker_descriptor"]["capabilities"]["mode"] = serde_json::json!("external_disabled");
+    assert!(serde_json::from_value::<FixedReviewGraph>(forged).is_err());
+    let mut forged = original.clone();
+    forged["worker_descriptor"]["capabilities"]["max_sensitivity"] =
+        serde_json::json!("restricted");
+    assert!(serde_json::from_value::<FixedReviewGraph>(forged).is_err());
+    let mut forged = original;
+    forged["fixture_sha256"] = serde_json::json!(sha256(b"other fixture"));
+    let changed: FixedReviewGraph = serde_json::from_value(forged).unwrap();
+    assert_ne!(graph.digest().unwrap(), changed.digest().unwrap());
+    let duplicate = format!(
+        "{{\"format\":\"awb-fixed-review-graph-v1\",{}",
+        &String::from_utf8(encoded).unwrap()[1..]
+    );
+    assert!(serde_json::from_str::<FixedReviewGraph>(&duplicate).is_err());
+}
+
+#[test]
+fn fixed_graph_exact_artifact_provenance_uses_accepted_dispatch_event_digest() {
+    let graph = fixed_graph();
+    let mut c = ReviewCatalog::new(EPOCH, "p", "g").unwrap();
+    c.register_connector(graph.worker_descriptor().clone())
+        .unwrap();
+    c.register_connector(graph.reviewer_descriptor().clone())
+        .unwrap();
+    let w = graph.task_scope(WORKER_JOB, 1).unwrap();
+    let order = c
+        .review_work_order(graph_draft(
+            &w,
+            Role::Worker,
+            "fixture:artifact-success",
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+    assert!(graph.validate_order(order.wire()).is_ok());
+    // Untrusted arbitrary instructions and extra edges are invalid graph
+    // data even though a general trusted-host workorder can carry text.
+    let mut bad = order.wire().clone();
+    bad.instruction = "arbitrary command".into();
+    assert_eq!(graph.validate_order(&bad), Err(Error::Input));
+    let mut bad = order.wire().clone();
+    bad.depends = vec![REVIEWER_JOB];
+    assert_eq!(graph.validate_order(&bad), Err(Error::Dependency));
+    let mut bad = order.wire().clone();
+    bad.scope.member_id = "other-worker".into();
+    assert_eq!(graph.validate_order(&bad), Err(Error::Scope));
+
+    let route = graph.worker_descriptor();
+    let spec = c
+        .approve_launch(
+            order,
+            &w,
+            (&route.id, &route.version, &route.profile),
+            &id(1),
+        )
+        .unwrap();
+    assert!(graph.validate_envelope(spec.envelope()).is_ok());
+    let (wire, mut gate) = c.start_synthetic(spec, &w).unwrap();
+    let body = "approved exact synthetic result";
+    let kinds = [
+        EventKind::Session {
+            session_id: "session".into(),
+        },
+        EventKind::Output {
+            channel: OutputChannel::Agent,
+            text: body.into(),
+        },
+        EventKind::Artifact {
+            name: "result.txt".into(),
+            bytes: body.len() as u64,
+            sha256: sha256(body.as_bytes()),
+        },
+        EventKind::Final {
+            outcome: Outcome::Completed,
+        },
+    ];
+    let mut framed = Vec::new();
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let mut line = event(&wire, i as u64 + 1, kind);
+        if i == 1 {
+            // Verify the exact raw accepted line is hashed, not reserialized
+            // JSON whose whitespace could otherwise disappear.
+            line.insert(0, b' ');
+        }
+        framed.extend_from_slice(&(line.len() as u64).to_be_bytes());
+        framed.extend_from_slice(&line);
+        gate.push_line(&line).unwrap();
+    }
+    let report = gate.finish(ProcessObservation::ExitSuccess);
+    let receipt = report.completion().unwrap();
+    assert_eq!(receipt.identity(), &wire.identity);
+    assert_eq!(receipt.launch_sha256(), wire.launch_sha256);
+    assert_eq!(receipt.event_sha256(), sha256(&framed));
+    assert_eq!(
+        receipt.artifact_declaration("result.txt"),
+        Some((body.len() as u64, sha256(body.as_bytes()).as_str()))
+    );
+    assert_eq!(receipt.artifact_declaration("other.txt"), None);
+    assert!(matches!(
+        c.approve_handoff(
+            receipt,
+            "result.txt",
+            "wrong bytes".into(),
+            readers(&["bob"])
+        ),
+        Err(Error::Artifact)
+    ));
+    let artifact = c
+        .approve_handoff(receipt, "result.txt", body.into(), readers(&["bob"]))
+        .unwrap();
+    assert_eq!(artifact.producer_identity().unwrap(), wire.identity);
+    assert_eq!(artifact.producer_launch_sha256, wire.launch_sha256);
+    assert_eq!(artifact.producer_event_sha256, sha256(&framed));
+    assert!(graph.validate_handoff_reference(&artifact).is_ok());
+
+    let mut bad = artifact.clone();
+    bad.producer_event_sha256 = "not-a-digest".into();
+    assert_eq!(graph.validate_handoff_reference(&bad), Err(Error::Artifact));
+    let mut bad = artifact.clone();
+    bad.key.attempt += 1;
+    assert_eq!(graph.validate_handoff_reference(&bad), Err(Error::Artifact));
+    let mut bad = artifact.clone();
+    bad.producer.member_id = "other-worker".into();
+    assert_eq!(graph.validate_handoff_reference(&bad), Err(Error::Artifact));
+    let mut bad = artifact.clone();
+    bad.bytes = u64::from(graph.worker_descriptor().capabilities.max_output_bytes) + 1;
+    assert_eq!(graph.validate_handoff_reference(&bad), Err(Error::Artifact));
+    let mut bad = artifact.clone();
+    bad.sensitivity = Sensitivity::ProjectPrivate;
+    assert_eq!(graph.validate_handoff_reference(&bad), Err(Error::Artifact));
+
+    let r = graph.task_scope(REVIEWER_JOB, 1).unwrap();
+    let reviewed = c
+        .review_work_order(graph_draft(
+            &r,
+            Role::Reviewer,
+            "fixture:review",
+            vec![artifact.key.clone()],
+            vec![WORKER_JOB],
+        ))
+        .unwrap();
+    assert!(graph.validate_order(reviewed.wire()).is_ok());
+    assert_eq!(reviewed.wire().handoffs[0].text, body);
+    let route = graph.reviewer_descriptor();
+    let spec = c
+        .approve_launch(
+            reviewed,
+            &r,
+            (&route.id, &route.version, &route.profile),
+            &id(2),
+        )
+        .unwrap();
+    assert!(graph.validate_envelope(spec.envelope()).is_ok());
+    // Rehashing an otherwise internally valid alternate route does not
+    // match the immutable graph's designated reviewer connector.
+    let mut wrong_route = spec.envelope().clone();
+    wrong_route.connector = graph.worker_descriptor().clone();
+    recompute_envelope(&mut wrong_route);
+    assert!(wrong_route.validate().is_ok());
+    assert_eq!(graph.validate_envelope(&wrong_route), Err(Error::Connector));
+    let mut wrong_body = spec.envelope().clone();
+    wrong_body.work.handoffs[0].text = "tampered".into();
+    recompute_envelope(&mut wrong_body);
+    assert!(graph.validate_envelope(&wrong_body).is_err());
+
+    // A syntactically plausible digest can be encoded as untrusted wire
+    // data. It cannot create a catalog grant or prove a committed predecessor.
+    let mut relabeled = spec.envelope().clone();
+    relabeled.work.handoffs[0].reference.producer_event_sha256 = sha256(b"other events");
+    recompute_envelope(&mut relabeled);
+    assert!(relabeled.validate().is_ok());
+    let other = ReviewCatalog::new(EPOCH, "p", "g").unwrap();
+    assert!(matches!(
+        other.review_work_order(graph_draft(
+            &r,
+            Role::Reviewer,
+            "fixture:review",
+            vec![artifact.key],
+            vec![WORKER_JOB]
+        )),
+        Err(Error::Missing)
+    ));
+    let (real_envelope, gate) = c.start_synthetic(spec, &r).unwrap();
+    assert_eq!(c.revalidate_started(&gate, &relabeled), Err(Error::Body));
+    assert!(c.revalidate_started(&gate, &real_envelope).is_ok());
+}

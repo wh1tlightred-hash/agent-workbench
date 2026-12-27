@@ -26,3 +26,32 @@ No actual model, external Agent, shell, network, file-backed artifact, or
 paid call. Tests exercise the pure in-memory contract, not the separate
 SQLite ledger, supervised subprocess, Windows confinement, real authentication
 or product acceptance. No independent 6.3 Max acceptance claimed here.
+
+## Fixed two-node synthetic graph milestone (separate Stage2)
+
+Base: isolated Stage1 commit d4fddfdc4295e4c945c6b87c6a9f2a51779cd021,
+tree c7f63fada02a1292901676cf106fd9160d66c3ee. Actual shared Rust 1.101.0
+Linux locked/offline developer validation:
+- cargo test --locked --offline: **13/13 integration tests passed**.
+- cargo fmt --check: passed.
+- cargo clippy --locked --offline --all-targets -- -D warnings: passed.
+- Previous stale-attempt review regression remains passing.
+- New fixed graph tests check exact stable job/role/member scope, no
+  alternate job/edge/DSL, strict invalid/duplicate/unknown serialized
+  fields, same-member/case aliases, invalid routes/private capability,
+  fixture hash changes graph digest, and exact digest round-trip.
+- New actual accepted-event test hashes raw length-framed lines (including
+  whitespace), derives receipt and artifact producer dispatch/work/
+  launch/event digests, verifies exact artifact declaration size/hash,
+  rejects wrong body, wrong member, mismatched attempt, invalid hash,
+  oversized or nonpublic artifact, rejects alternate valid rehashed
+  connector and wrong body, and denies handoff reconstruction from a
+  fresh catalog. Valid rehashed wire metadata remains data, not authority;
+  unchanged activated gate rejects it.
+
+This is pure contract verification, not end-to-end process execution,
+ledger predecessor CAS, crash/restart handoff reconstruction or a true
+external Agent review. The new graph is fixed Worker job1 → Reviewer
+job2 only, no arbitrary graph DSL/cycles can be supplied. No real Agent,
+model, shell, tool, private source or network call. Exact predecessor
+terminal evidence comparison is the separate ledger's responsibility.

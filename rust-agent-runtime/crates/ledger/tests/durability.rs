@@ -940,3 +940,206 @@ fn legacy_running_observed_row_migrates_without_claiming_child_spawn() {
     assert_eq!(view["runs"][0]["running_state_committed"], true);
     assert!(view["runs"][0].get("running_observed").is_none());
 }
+
+#[test]
+fn permanent_client_cardinality_preflight_preserves_the_same_review_for_existing_client() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut ledger = create(&path, 1, 1);
+    let mut c = catalog("p", "g");
+    // Admit 256 distinct clients with 128 synthetic reserve/stop pairs;
+    // no process, activation, model or real external effect is involved.
+    for job in 1..=128u32 {
+        let spec = prepare(&mut c, &scope("p", "g", job, 1), u64::from(job));
+        let d = spec.envelope().identity.clone();
+        let a = RequestKey::new(&format!("{:032x}", job * 2 - 1), 1).unwrap();
+        let b = RequestKey::new(&format!("{:032x}", job * 2), 1).unwrap();
+        ledger.reserve(a, spec, 1).unwrap();
+        ledger.stop(b, &d).unwrap();
+    }
+    let s = scope("p", "g", 129, 1);
+    let order = c
+        .review_work_order(WorkOrderDraft {
+            scope: s.clone(),
+            role: Role::Worker,
+            title: "still reviewed".into(),
+            instruction: "synthetic".into(),
+            acceptance: "bounded test".into(),
+            depends: vec![],
+            source_keys: vec![],
+            handoff_keys: vec![],
+        })
+        .unwrap();
+    let new = format!("{:032x}", 257);
+    let a = RequestKey::new(&new, 1).unwrap();
+    let b = RequestKey::new(&new, 2).unwrap();
+    assert_eq!(ledger.check_reservation_available(&s), Ok(()));
+    assert_eq!(ledger.receipt(&a).unwrap(), ReceiptStatus::Unknown);
+    assert_eq!(ledger.receipt(&b).unwrap(), ReceiptStatus::Unknown);
+    let revision = ledger.revision();
+    assert_eq!(
+        ledger.check_request_keys_available(&a, &b),
+        Err(LedgerError::Limit)
+    );
+    assert_eq!(ledger.revision(), revision);
+    let existing = format!("{:032x}", 1);
+    let a = RequestKey::new(&existing, 2).unwrap();
+    let b = RequestKey::new(&existing, 3).unwrap();
+    assert_eq!(ledger.check_request_keys_available(&a, &b), Ok(()));
+    assert_eq!(
+        ledger.check_request_keys_available(&a, &a),
+        Err(LedgerError::Invalid)
+    );
+    assert_eq!(ledger.revision(), revision);
+    let spec = c
+        .approve_launch(
+            order,
+            &s,
+            ("fake-cli", "v1", "synthetic"),
+            &format!("{:032x}", 129),
+        )
+        .unwrap();
+    let mut r = ledger.reserve(a, spec, 1).unwrap();
+    assert!(
+        ledger
+            .activate(b, r.prepared.as_mut().unwrap(), &c)
+            .unwrap()
+            .permit
+            .is_some()
+    );
+    assert_eq!(ledger.dispatch_commits(), 1);
+}
+
+#[test]
+fn full_rolling_tail_cannot_omit_later_activation_or_reconcile() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut ledger = create(&path, 2, 2);
+    let mut c = catalog("p", "g");
+    for job in 1..=127u32 {
+        let spec = prepare(&mut c, &scope("p", "g", job, 1), u64::from(job));
+        let d = spec.envelope().identity.clone();
+        let seq = u64::from(job) * 2 - 1;
+        ledger.reserve(req(seq), spec, 1).unwrap();
+        ledger.stop(req(seq + 1), &d).unwrap();
+    }
+    for job in 128..=129u32 {
+        ledger
+            .reserve(
+                req(u64::from(job) + 127),
+                prepare(&mut c, &scope("p", "g", job, 1), u64::from(job)),
+                1,
+            )
+            .unwrap();
+    }
+    // 256 retained receipts exactly. Both last leases really are Reserved.
+    // Forge only the phase/flag, retaining its Reserve but no Activate.
+    drop(ledger);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let original: Vec<u8> = conn
+        .query_row("SELECT payload FROM awb_run_snapshot WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    drop(conn);
+    rewrite_snapshot(&path, |v| {
+        assert_eq!(v["receipts"].as_array().unwrap().len(), 256);
+        v["runs"][128]["phase"] = serde_json::json!({"phase":"launch_committed"});
+        v["runs"][128]["launch_committed"] = serde_json::json!(true);
+    });
+    assert_eq!(
+        Ledger::recover(&path, WORKSPACE).err(),
+        Some(LedgerError::CorruptStore)
+    );
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE awb_run_snapshot SET payload=?1 WHERE id=1",
+        [original],
+    )
+    .unwrap();
+    drop(conn);
+    let mut ledger = Ledger::recover(&path, WORKSPACE).unwrap();
+    let mut r = ledger
+        .reserve(req(257), prepare(&mut c, &scope("p", "g", 130, 1), 130), 1)
+        .unwrap();
+    let permit = ledger
+        .activate(req(258), r.prepared.as_mut().unwrap(), &c)
+        .unwrap()
+        .permit
+        .unwrap();
+    drop(permit);
+    let d = ledger.runs()[129].identity().clone();
+    ledger.mark_launch_uncertain(req(259), &d).unwrap();
+    drop(ledger);
+    // Unknown's applicable transitions and receipts remain in the tail.
+    // A terminal abandonment without its later Reconcile receipt is corrupt.
+    rewrite_snapshot(&path, |v| {
+        assert_eq!(v["receipts"].as_array().unwrap().len(), 256);
+        v["runs"][129]["phase"] = serde_json::json!({"phase":"terminal","outcome":{"kind":"abandoned_unknown","reason":"interrupted"}});
+    });
+    assert_eq!(
+        Ledger::recover(&path, WORKSPACE).err(),
+        Some(LedgerError::CorruptStore)
+    );
+}
+
+#[test]
+fn legitimate_rotated_activation_suffix_and_fully_evicted_abandonment_recover() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut ledger = create(&path, 1, 1);
+    let mut c = catalog("p", "g");
+    let mut r = ledger
+        .reserve(req(1), prepare(&mut c, &scope("p", "g", 1, 1), 1), 1)
+        .unwrap();
+    let permit = ledger
+        .activate(req(2), r.prepared.as_mut().unwrap(), &c)
+        .unwrap()
+        .permit
+        .unwrap();
+    drop(permit);
+    let d = ledger.runs()[0].identity().clone();
+    ledger.mark_launch_uncertain(req(3), &d).unwrap();
+    ledger.abandon_unknown(req(4), &d, true).unwrap();
+    for job in 2..=127u32 {
+        let spec = prepare(&mut c, &scope("p", "g", job, 1), u64::from(job));
+        let d = spec.envelope().identity.clone();
+        let seq = u64::from(job) * 2 + 1;
+        ledger.reserve(req(seq), spec, 1).unwrap();
+        ledger.stop(req(seq + 1), &d).unwrap();
+    }
+    // After 257 commits only the earliest Reserve falls off the tail.
+    ledger
+        .reserve(req(257), prepare(&mut c, &scope("p", "g", 128, 1), 128), 1)
+        .unwrap();
+    drop(ledger);
+    let mut ledger = Ledger::recover(&path, WORKSPACE).unwrap();
+    assert_eq!(ledger.receipt(&req(1)).unwrap(), ReceiptStatus::Expired);
+    assert!(matches!(
+        ledger.receipt(&req(2)).unwrap(),
+        ReceiptStatus::Applied(_)
+    ));
+    assert!(matches!(
+        ledger.receipt(&req(4)).unwrap(),
+        ReceiptStatus::Applied(_)
+    ));
+    // Four further commits evict the remainder of that old lifecycle.
+    for (job, seq) in [(129u32, 258u64), (130, 260)] {
+        let spec = prepare(&mut c, &scope("p", "g", job, 1), u64::from(job));
+        let d = spec.envelope().identity.clone();
+        ledger.reserve(req(seq), spec, 1).unwrap();
+        ledger.stop(req(seq + 1), &d).unwrap();
+    }
+    drop(ledger);
+    let ledger = Ledger::recover(&path, WORKSPACE).unwrap();
+    assert_eq!(ledger.receipt(&req(4)).unwrap(), ReceiptStatus::Expired);
+    assert_eq!(
+        ledger.runs()[0].phase(),
+        Phase::Terminal {
+            outcome: Terminal::AbandonedUnknown {
+                reason: UnknownReason::Interrupted
+            }
+        }
+    );
+    assert_eq!(ledger.dispatch_commits(), 1);
+}

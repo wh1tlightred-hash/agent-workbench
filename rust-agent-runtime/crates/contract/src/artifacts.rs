@@ -78,6 +78,10 @@ impl ReviewCatalog {
         }
         let reference = ArtifactRef {
             producer: scope,
+            producer_dispatch_id: receipt.identity.dispatch_id.clone(),
+            producer_work_sha256: receipt.identity.work_sha256.clone(),
+            producer_launch_sha256: receipt.launch_sha256.clone(),
+            producer_event_sha256: receipt.event_sha256.clone(),
             key: key.clone(),
             bytes: declaration.bytes,
             sha256: declaration.sha256.clone(),

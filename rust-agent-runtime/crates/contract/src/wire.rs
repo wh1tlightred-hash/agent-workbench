@@ -49,9 +49,12 @@ pub(crate) fn hex(s: &str, n: usize) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 pub fn sha256(bytes: &[u8]) -> String {
+    digest_hex(digest(&SHA256, bytes).as_ref())
+}
+pub(crate) fn digest_hex(bytes: &[u8]) -> String {
     use fmt::Write;
-    let mut out = String::with_capacity(64);
-    for b in digest(&SHA256, bytes).as_ref() {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         write!(out, "{b:02x}").expect("string write");
     }
     out
@@ -276,12 +279,32 @@ pub struct ArtifactKey {
 #[serde(deny_unknown_fields)]
 pub struct ArtifactRef {
     pub producer: AttemptScope,
+    // Exact completed dispatch and accepted event stream, not just a task
+    // scope that another catalog or attempt could reproduce.
+    pub producer_dispatch_id: String,
+    pub producer_work_sha256: String,
+    pub producer_launch_sha256: String,
+    pub producer_event_sha256: String,
     pub key: ArtifactKey,
     pub sha256: String,
     pub bytes: u64,
     pub sensitivity: Sensitivity,
     pub inherited_sources: Vec<SourceRef>,
     pub upstream_artifacts: Vec<ArtifactKey>,
+}
+impl ArtifactRef {
+    /// Wire metadata only; durable host must match these exact digests
+    /// against the actual committed predecessor's terminal evidence.
+    pub fn producer_identity(&self) -> Result<DispatchIdentity> {
+        if !hex(&self.producer_launch_sha256, 64) || !hex(&self.producer_event_sha256, 64) {
+            return Err(Error::Artifact);
+        }
+        DispatchIdentity::new(
+            &self.producer,
+            &self.producer_dispatch_id,
+            &self.producer_work_sha256,
+        )
+    }
 }
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,7 +392,7 @@ impl WireWorkOrder {
         let mut artifacts = BTreeSet::new();
         for h in &self.handoffs {
             let r = &h.reference;
-            r.producer.validate()?;
+            r.producer_identity()?;
             if !artifacts.insert(&r.key) {
                 return Err(Error::Duplicate);
             }

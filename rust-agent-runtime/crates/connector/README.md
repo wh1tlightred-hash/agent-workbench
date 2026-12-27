@@ -32,3 +32,17 @@ Lifecycle evidence is separated: `process_spawned` confirms the owned spawn,
 (group absent), and remains absent without an explicit successful root reap.
 None confirms full descendant drain or remote effects. Timeout/cancellation
 still remain Unknown regardless of local cleanup.
+
+For the fixed two-node synthetic graph, separate descriptors retain the
+legacy text-only route unchanged. The artifact-worker route validates
+exactly one declaration of `result.txt`, where the declared byte count and
+SHA256 match the complete accepted synthetic text. The reviewer route takes
+one session-approved public worker handoff, exact producer dispatch/work/
+launch/event digest and independent member dependency. It recomputes and
+checks a canonical typed verdict, including artifact key/hash and producer
+identity, before returning it after terminal ledger CAS. Review pass/fail is
+not process success/failure and cannot authorize further work. Raw reviewer
+JSON is not exposed by the general text accessor. No arbitrary task strings,
+paths, tools, arguments, account data or real agents are part of these fixed
+graph routes. Extra synthetic fault scenarios are restricted to connector QA,
+not the host graph's task menu.

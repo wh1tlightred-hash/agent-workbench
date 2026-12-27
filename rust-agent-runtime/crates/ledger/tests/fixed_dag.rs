@@ -1,0 +1,594 @@
+//! Fixed synthetic graph; all event streams are in-memory, no Agent subprocess.
+use awb_agent_contract::*;
+use awb_durable_agent_ledger::{
+    Error as LedgerError, Ledger, Limits, Phase, ReceiptStatus, RequestKey, RouteGrant,
+    SyntheticWorker, Terminal,
+};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+const WORKSPACE: &str = "0123456789abcdef0123456789abcdef";
+const CLIENT: &str = "f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+const PIN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MARKER: &str = "WORKBENCH_SYNTHETIC_OK";
+fn req(seq: u64) -> RequestKey {
+    RequestKey::new(CLIENT, seq).unwrap()
+}
+fn descriptor(worker: bool) -> ConnectorDescriptor {
+    ConnectorDescriptor {
+        id: if worker {
+            "synthetic-artifact-worker"
+        } else {
+            "synthetic-reviewer"
+        }
+        .into(),
+        version: "v1".into(),
+        profile: "isolated-fixture".into(),
+        capabilities: CapabilityManifest {
+            mode: ConnectorMode::SyntheticProcess,
+            structured_events: true,
+            supports_cancel: true,
+            allowed_channels: BTreeSet::from([OutputChannel::Agent]),
+            max_sensitivity: Sensitivity::Public,
+            max_events: 16,
+            max_output_bytes: 8192,
+            max_artifacts: u16::from(worker),
+            timeout_ms: 1000,
+        },
+    }
+}
+fn plan(pin: &str) -> FixedReviewGraph {
+    FixedReviewGraph::new(
+        WORKSPACE,
+        "p",
+        "g",
+        "run",
+        "worker",
+        "reviewer",
+        descriptor(true),
+        descriptor(false),
+        pin,
+    )
+    .unwrap()
+}
+fn grants() -> Vec<RouteGrant> {
+    [true, false]
+        .into_iter()
+        .map(|w| RouteGrant::synthetic(&descriptor(w), 1).unwrap())
+        .collect()
+}
+fn limits() -> Limits {
+    Limits {
+        per_project: 1,
+        global: 1,
+    }
+}
+struct Temp(PathBuf);
+impl Temp {
+    fn new() -> Self {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).unwrap();
+        let dir = std::env::temp_dir().join(format!("awb-fixed-dag-{}", sha256(&random)));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+    fn file(&self) -> PathBuf {
+        self.0.join("plan.sqlite")
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn create(path: &Path, graph: &FixedReviewGraph) -> Ledger {
+    Ledger::create_with_plan(path, WORKSPACE, limits(), grants(), graph.clone()).unwrap()
+}
+fn catalog() -> ReviewCatalog {
+    let mut c = ReviewCatalog::new(WORKSPACE, "p", "g").unwrap();
+    c.register_connector(descriptor(true)).unwrap();
+    c.register_connector(descriptor(false)).unwrap();
+    c
+}
+fn order(
+    c: &ReviewCatalog,
+    g: &FixedReviewGraph,
+    job: u32,
+    attempt: u32,
+    instruction: &str,
+    handoff: Option<ArtifactKey>,
+) -> WorkOrder {
+    c.review_work_order(WorkOrderDraft {
+        scope: g.task_scope(job, attempt).unwrap(),
+        role: if job == 1 {
+            Role::Worker
+        } else {
+            Role::Reviewer
+        },
+        title: format!("Synthetic task {job}"),
+        instruction: instruction.into(),
+        acceptance: "Accept only the exact scoped synthetic evidence".into(),
+        depends: if job == 1 { vec![] } else { vec![1] },
+        source_keys: vec![],
+        handoff_keys: handoff.into_iter().collect(),
+    })
+    .unwrap()
+}
+fn approve(
+    c: &mut ReviewCatalog,
+    g: &FixedReviewGraph,
+    job: u32,
+    attempt: u32,
+    dispatch: u64,
+    instruction: &str,
+    handoff: Option<ArtifactKey>,
+) -> LaunchSpec {
+    let o = order(c, g, job, attempt, instruction, handoff);
+    let route = descriptor(job == 1);
+    c.approve_launch(
+        o,
+        &g.task_scope(job, attempt).unwrap(),
+        (&route.id, &route.version, &route.profile),
+        &format!("{dispatch:032x}"),
+    )
+    .unwrap()
+}
+fn events(d: &DispatchIdentity, text: &str, artifact: bool) -> Vec<Vec<u8>> {
+    let mut events = vec![
+        EventKind::Session {
+            session_id: "synthetic".into(),
+        },
+        EventKind::Output {
+            channel: OutputChannel::Agent,
+            text: text.into(),
+        },
+    ];
+    if artifact {
+        events.push(EventKind::Artifact {
+            name: "result.txt".into(),
+            bytes: text.len() as u64,
+            sha256: sha256(text.as_bytes()),
+        });
+    }
+    events.push(EventKind::Final {
+        outcome: Outcome::Completed,
+    });
+    events
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            serde_json::to_vec(&AgentEvent {
+                identity: d.clone(),
+                seq: i as u64 + 1,
+                kind,
+            })
+            .unwrap()
+        })
+        .collect()
+}
+fn emit(worker: &mut SyntheticWorker, text: &str, artifact: bool) {
+    for line in events(worker.identity(), text, artifact) {
+        worker.push_line(&line).unwrap();
+    }
+}
+fn producer(ledger: &mut Ledger, c: &mut ReviewCatalog, g: &FixedReviewGraph) -> ArtifactRef {
+    let spec = approve(c, g, 1, 1, 1, "fixture:artifact-success", None);
+    let mut reservation = ledger.reserve(req(1), spec, 1).unwrap();
+    let permit = ledger
+        .activate(req(2), reservation.prepared.as_mut().unwrap(), c)
+        .unwrap()
+        .permit
+        .unwrap();
+    let mut worker = ledger.begin_synthetic(permit, c).unwrap();
+    emit(&mut worker, MARKER, true);
+    let completed = ledger
+        .finish(worker, ProcessObservation::ExitSuccess)
+        .unwrap();
+    assert_eq!(
+        completed.phase,
+        Phase::Terminal {
+            outcome: Terminal::Completed
+        }
+    );
+    let report = completed.report.unwrap();
+    let proof = report.completion().unwrap();
+    assert_eq!(ledger.runs()[0].event_sha256(), Some(proof.event_sha256()));
+    assert_eq!(
+        ledger.runs()[0].artifact_declaration(),
+        Some((
+            "result.txt",
+            MARKER.len() as u64,
+            sha256(MARKER.as_bytes()).as_str()
+        ))
+    );
+    c.approve_handoff(
+        proof,
+        "result.txt",
+        MARKER.into(),
+        BTreeSet::from(["reviewer".into()]),
+    )
+    .unwrap()
+}
+fn foreign_handoff(
+    c: &mut ReviewCatalog,
+    g: &FixedReviewGraph,
+    dispatch: u64,
+    text: &str,
+    instruction: &str,
+) -> ArtifactRef {
+    // An independent synthetic catalog can manufacture internally consistent
+    // proof data for a different attempt/event stream. It has NOT committed
+    // that result in the durable ledger, so reviewer reservation must reject it.
+    let spec = approve(c, g, 1, 1, dispatch, instruction, None);
+    let (envelope, mut gate) = c
+        .start_synthetic(spec, &g.task_scope(1, 1).unwrap())
+        .unwrap();
+    for line in events(&envelope.identity, text, true) {
+        gate.push_line(&line).unwrap();
+    }
+    let report = gate.finish(ProcessObservation::ExitSuccess);
+    c.approve_handoff(
+        report.completion().unwrap(),
+        "result.txt",
+        text.into(),
+        BTreeSet::from(["reviewer".into()]),
+    )
+    .unwrap()
+}
+fn raw_revision(path: &Path) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT revision FROM awb_run_snapshot WHERE id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn exact_completed_predecessor_is_required_and_valid_chain_replays_only_once() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    let mut ledger = create(&path, &graph);
+    let reviewer = graph.task_scope(2, 1).unwrap();
+    let rev = ledger.revision();
+    assert_eq!(
+        ledger.check_reservation_available(&reviewer),
+        Err(LedgerError::Dependency)
+    );
+    let mut unattached = catalog();
+    let ref0 = foreign_handoff(
+        &mut unattached,
+        &graph,
+        1,
+        MARKER,
+        "fixture:artifact-success",
+    );
+    let spec = approve(
+        &mut unattached,
+        &graph,
+        2,
+        1,
+        2,
+        "fixture:review",
+        Some(ref0.key),
+    );
+    assert_eq!(
+        ledger.reserve(req(3), spec, 1).err(),
+        Some(LedgerError::Dependency)
+    );
+    assert_eq!(ledger.revision(), rev);
+    assert_eq!(ledger.receipt(&req(3)).unwrap(), ReceiptStatus::Unknown);
+    let mut c = catalog();
+    let actual = producer(&mut ledger, &mut c, &graph);
+    assert_eq!(ledger.check_reservation_available(&reviewer), Ok(()));
+    let revision = ledger.revision();
+    for (dispatch, text, instruction) in [
+        (8, MARKER, "fixture:artifact-success"),
+        (
+            1,
+            "WORKBENCH_SYNTHETIC_NEEDS_REVIEW",
+            "fixture:artifact-success",
+        ),
+        (1, MARKER, "fixture:artifact-review-fail"),
+    ] {
+        let mut foreign = catalog();
+        let h = foreign_handoff(&mut foreign, &graph, dispatch, text, instruction);
+        let attempted = approve(&mut foreign, &graph, 2, 1, 2, "fixture:review", Some(h.key));
+        assert_eq!(
+            ledger.reserve(req(3), attempted, 1).err(),
+            Some(LedgerError::Dependency)
+        );
+        assert_eq!(ledger.revision(), revision);
+        assert_eq!(ledger.receipt(&req(3)).unwrap(), ReceiptStatus::Unknown);
+    }
+    let spec = approve(
+        &mut c,
+        &graph,
+        2,
+        1,
+        2,
+        "fixture:review",
+        Some(actual.key.clone()),
+    );
+    let mut r = ledger.reserve(req(3), spec, 1).unwrap();
+    assert!(ledger.runs()[1].predecessor().is_some_and(|p| p == &actual));
+    let active = ledger
+        .activate(req(4), r.prepared.as_mut().unwrap(), &c)
+        .unwrap();
+    let before = ledger.revision();
+    let duplicate = ledger
+        .activate(req(4), r.prepared.as_mut().unwrap(), &c)
+        .unwrap();
+    assert!(duplicate.receipt.replayed && duplicate.permit.is_none());
+    assert_eq!(ledger.revision(), before);
+    let mut worker = ledger.begin_synthetic(active.permit.unwrap(), &c).unwrap();
+    emit(&mut worker, "Synthetic reviewer verdict", false);
+    assert_eq!(
+        ledger
+            .finish(worker, ProcessObservation::ExitSuccess)
+            .unwrap()
+            .phase,
+        Phase::Terminal {
+            outcome: Terminal::Completed
+        }
+    );
+    assert_eq!(ledger.dispatch_commits(), 2);
+    assert_eq!(ledger.active_slots(None), 0);
+    // Rebuild the exact *synthetic* proof via an independent contract test
+    // catalog only to exercise durable replay; no worker is actually launched.
+    let mut replay = catalog();
+    let h = foreign_handoff(&mut replay, &graph, 1, MARKER, "fixture:artifact-success");
+    let r = ledger
+        .reserve(
+            req(3),
+            approve(&mut replay, &graph, 2, 1, 2, "fixture:review", Some(h.key)),
+            1,
+        )
+        .unwrap();
+    assert!(r.receipt.replayed && r.prepared.is_none());
+    assert_eq!(ledger.dispatch_commits(), 2);
+    let status = ledger.status().unwrap();
+    assert_eq!(status.plan, Some(&graph));
+    assert_eq!(status.plan_sha256, Some(graph.digest().unwrap().as_str()));
+    let bytes: Vec<u8> = rusqlite::Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT payload FROM awb_run_snapshot WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains(MARKER));
+    drop(ledger);
+    let reopened = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    assert!(
+        reopened.runs()[1]
+            .predecessor()
+            .is_some_and(|p| p == &actual)
+    );
+    assert_eq!(
+        reopened.check_reservation_available(&graph.task_scope(2, 2).unwrap()),
+        Err(LedgerError::DuplicateAttempt)
+    );
+    assert_eq!(reopened.dispatch_commits(), 2);
+}
+
+#[test]
+fn wrong_plan_recovery_and_wrong_routes_are_rejected_before_mutation() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    assert!(
+        Ledger::create_with_plan(
+            &path,
+            WORKSPACE,
+            limits(),
+            vec![RouteGrant::synthetic(&descriptor(true), 1).unwrap()],
+            graph.clone()
+        )
+        .is_err()
+    );
+    assert!(!path.exists());
+    let ledger = create(&path, &graph);
+    let revision = ledger.revision();
+    let mut wrong_scope = graph.task_scope(1, 1).unwrap();
+    wrong_scope.member_id = "reviewer".into();
+    assert_eq!(
+        ledger.check_reservation_available(&wrong_scope),
+        Err(LedgerError::Dependency)
+    );
+    drop(ledger);
+    assert_eq!(
+        Ledger::recover(&path, WORKSPACE).err(),
+        Some(LedgerError::Dependency)
+    );
+    let other = plan(&"b".repeat(64));
+    assert_eq!(
+        Ledger::recover_with_plan(&path, WORKSPACE, Some(&other)).err(),
+        Some(LedgerError::Dependency)
+    );
+    assert_eq!(raw_revision(&path), revision);
+    let mut ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    let mut c = catalog();
+    let o = order(&c, &graph, 1, 1, "fixture:artifact-success", None);
+    let wrong = descriptor(false);
+    let forged = c
+        .approve_launch(
+            o,
+            &graph.task_scope(1, 1).unwrap(),
+            (&wrong.id, &wrong.version, &wrong.profile),
+            &format!("{:032x}", 1),
+        )
+        .unwrap();
+    let before = ledger.revision();
+    assert_eq!(
+        ledger.reserve(req(1), forged, 1).err(),
+        Some(LedgerError::Dependency)
+    );
+    assert_eq!(ledger.revision(), before);
+}
+
+#[test]
+fn restart_exposes_graph_but_never_rehydrates_handoff_authority_or_dispatches() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    let mut ledger = create(&path, &graph);
+    let mut c = catalog();
+    let h = producer(&mut ledger, &mut c, &graph);
+    drop(c);
+    drop(ledger);
+    let mut ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    assert_eq!(ledger.dispatch_commits(), 1);
+    assert_eq!(ledger.runs().len(), 1);
+    let fresh_catalog = catalog();
+    // The durable readiness predicate alone is not permission to read or
+    // reconstruct a handoff. A fresh catalog has no approved artifact.
+    let s = graph.task_scope(2, 1).unwrap();
+    assert_eq!(ledger.check_reservation_available(&s), Ok(()));
+    assert!(
+        fresh_catalog
+            .review_work_order(WorkOrderDraft {
+                scope: s,
+                role: Role::Reviewer,
+                title: "review".into(),
+                instruction: "fixture:review".into(),
+                acceptance: "exact reference".into(),
+                depends: vec![1],
+                source_keys: vec![],
+                handoff_keys: vec![h.key]
+            })
+            .is_err()
+    );
+    let rev = ledger.revision();
+    assert_eq!(ledger.receipt(&req(3)).unwrap(), ReceiptStatus::Unknown);
+    assert_eq!(ledger.dispatch_commits(), 1);
+    assert_eq!(ledger.revision(), rev);
+    // A new attempt of the successful producer cannot fabricate recovery.
+    let mut fresh = catalog();
+    let spec = approve(
+        &mut fresh,
+        &graph,
+        1,
+        2,
+        4,
+        "fixture:artifact-success",
+        None,
+    );
+    assert_eq!(
+        ledger.reserve(req(3), spec, 1).err(),
+        Some(LedgerError::DuplicateAttempt)
+    );
+    assert_eq!(ledger.revision(), rev);
+}
+
+#[test]
+fn corrupt_predecessor_terminal_event_or_causal_order_fails_closed() {
+    for case in [
+        "event",
+        "phase",
+        "order",
+        "artifact_hash",
+        "artifact_size",
+        "missing_artifact",
+    ] {
+        let temp = Temp::new();
+        let path = temp.file();
+        let graph = plan(PIN);
+        let mut ledger = create(&path, &graph);
+        let mut c = catalog();
+        let h = producer(&mut ledger, &mut c, &graph);
+        ledger
+            .reserve(
+                req(3),
+                approve(&mut c, &graph, 2, 1, 2, "fixture:review", Some(h.key)),
+                1,
+            )
+            .unwrap();
+        drop(ledger);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row("SELECT payload FROM awb_run_snapshot WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        match case {
+            "event" => value["runs"][0]["event_sha256"] = serde_json::json!("0".repeat(64)),
+            "phase" => {
+                value["runs"][0]["phase"] =
+                    serde_json::json!({"phase":"terminal","outcome":{"kind":"stopped"}})
+            }
+            "order" => value["runs"].as_array_mut().unwrap().swap(0, 1),
+            "artifact_hash" => {
+                value["runs"][0]["artifact_declaration"]["sha256"] =
+                    serde_json::json!("0".repeat(64))
+            }
+            "artifact_size" => {
+                value["runs"][0]["artifact_declaration"]["bytes"] = serde_json::json!(1)
+            }
+            "missing_artifact" => {
+                value["runs"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("artifact_declaration");
+            }
+            _ => unreachable!(),
+        }
+        conn.execute(
+            "UPDATE awb_run_snapshot SET payload=?1 WHERE id=1",
+            [serde_json::to_vec(&value).unwrap()],
+        )
+        .unwrap();
+        drop(conn);
+        let revision = raw_revision(&path);
+        assert_eq!(
+            Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).err(),
+            Some(LedgerError::CorruptStore),
+            "{case}"
+        );
+        assert_eq!(raw_revision(&path), revision);
+    }
+}
+
+#[test]
+fn completed_claim_without_producer_declaration_is_unknown_and_holds_slot() {
+    let temp = Temp::new();
+    let path = temp.file();
+    let graph = plan(PIN);
+    let mut ledger = create(&path, &graph);
+    let mut c = catalog();
+    let spec = approve(&mut c, &graph, 1, 1, 1, "fixture:artifact-success", None);
+    let mut r = ledger.reserve(req(1), spec, 1).unwrap();
+    let active = ledger
+        .activate(req(2), r.prepared.as_mut().unwrap(), &c)
+        .unwrap();
+    let mut worker = ledger.begin_synthetic(active.permit.unwrap(), &c).unwrap();
+    // Generic EventGate accepts Completed with meaningful Agent output;
+    // a graph producer has the stricter required artifact contract.
+    emit(&mut worker, MARKER, false);
+    let settled = ledger
+        .finish(worker, ProcessObservation::ExitSuccess)
+        .unwrap();
+    assert_eq!(
+        settled.phase,
+        Phase::Unknown {
+            reason: UnknownReason::ProtocolViolation
+        }
+    );
+    assert!(settled.report.is_none());
+    assert!(ledger.runs()[0].artifact_declaration().is_none());
+    assert_eq!(ledger.active_slots(None), 1);
+    assert_eq!(
+        ledger.check_reservation_available(&graph.task_scope(2, 1).unwrap()),
+        Err(LedgerError::Dependency)
+    );
+    drop(ledger);
+    let ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    assert_eq!(ledger.active_slots(None), 1);
+    assert_eq!(ledger.dispatch_commits(), 1);
+    assert_eq!(ledger.runs()[0].phase(), settled.phase);
+}

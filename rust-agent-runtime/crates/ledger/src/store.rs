@@ -177,6 +177,7 @@ mod tests {
             },
             owner_epoch: 1,
             grants: vec![RouteGrant::fake(&connector, 1).unwrap()],
+            plan: None,
             runs: vec![],
             clients: vec![],
             receipts: vec![],

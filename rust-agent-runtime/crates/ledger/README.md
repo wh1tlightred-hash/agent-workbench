@@ -51,3 +51,28 @@ just edit an isolated in-memory catalog while a worker can complete. The
 catalog's newer revision rejects eventual handoff proof, and the ledger's
 durable Stop/route revoke rejects late successful publication. Coordinated
 source-grant persistence is a later integration gate, not claimed here.
+
+## Fixed synthetic worker → reviewer graph
+
+`create_with_plan` accepts only the contract's fixed two-task plan, exact
+workspace identity, fixture pin and both descriptors. The immutable graph
+and canonical digest are persisted with the snapshot. Unknown or absent
+expected graph on `recover_with_plan` fails before recovery CAS; the legacy
+`recover` is deliberately for unplanned workspaces only. Legacy `None`
+fields are omitted from snapshot/Binding serialization, preserving existing
+request digests and receipt replay.
+
+The planned worker must produce a completed contract receipt for the exact
+launch and event digest and declare `result.txt` with bounded size and SHA256.
+Its declaration metadata (not bytes) and terminal state commit together. A
+missing/invalid declaration leaves Unknown with slot held and no completion
+proof. Reviewer reserve requires the exact one approved handoff reference
+from the sealed envelope, matches its producer's full dispatch identity,
+launch/event hashes and committed declaration, then persists the link with
+the reservation receipt in one CAS. Activation and pre-spawn begin recheck
+the immutable plan/binding and live catalog. Reopen verifies the predecessor
+appears earlier, is Completed, has matching declaration/terminal proof, and
+belongs to the same plan. The plan/edge/declaration are status metadata, not
+permission reconstruction. There is no auto-relaunch, automatic handoff
+restoration, or artifact-body persistence. A fresh catalog cannot turn
+persisted metadata into a usable handoff; owner must remain fail-closed.

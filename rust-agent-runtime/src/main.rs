@@ -1,4 +1,4 @@
-use awb_agent_runtime::{Command, RuntimeSession, initialize};
+use awb_agent_runtime::{Command, RuntimeSession, initialize, initialize_dag};
 use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -56,12 +56,18 @@ fn serve(root: &Path) -> Result<(), ()> {
 fn main() -> std::process::ExitCode {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 3 {
-        eprintln!("Usage: awb-agent-runtime init-synthetic NEW_DIR | synthetic-session DIR");
+        eprintln!(
+            "Usage: awb-agent-runtime init-synthetic NEW_DIR | init-synthetic-dag NEW_DIR | synthetic-session DIR"
+        );
         return std::process::ExitCode::FAILURE;
     }
     let root = Path::new(&args[2]);
     let result = match args[1].to_str() {
-        Some("init-synthetic") => match initialize(root) {
+        Some("init-synthetic" | "init-synthetic-dag") => match if args[1] == "init-synthetic-dag" {
+            initialize_dag(root)
+        } else {
+            initialize(root)
+        } {
             Ok(marker) => write(
                 &mut io::stdout().lock(),
                 &json!({"ok":true,"event":"initialized","marker":marker}),

@@ -269,6 +269,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::new_mode(false)
+    }
+    fn new_dag() -> Self {
+        Self::new_mode(true)
+    }
+    fn new_mode(dag: bool) -> Self {
         let sb = Sandbox::new();
         let bin = sb.root.join("bin");
         fs::create_dir(&bin).expect("isolated binaries directory");
@@ -282,12 +288,24 @@ impl Fixture {
         fs::copy(env!("CARGO_BIN_EXE_awb-mock-agent"), &fake).expect("fixture built by Cargo");
         let host = host.canonicalize().unwrap();
         let root = sb.data_dir();
-        let mut init = Session::spawn(&host, &["init-synthetic", root.to_str().unwrap()]);
+        let mode = if dag {
+            "init-synthetic-dag"
+        } else {
+            "init-synthetic"
+        };
+        let mut init = Session::spawn(&host, &[mode, root.to_str().unwrap()]);
         let response = init.receive();
         event(&response, "initialized");
         assert!(init.finish(), "init failed");
         let marker = response["marker"].clone();
-        assert_eq!(marker["format"], "awb-synthetic-runtime-v1");
+        assert_eq!(
+            marker["format"],
+            if dag {
+                "awb-synthetic-dag-v1"
+            } else {
+                "awb-synthetic-runtime-v1"
+            }
+        );
         hex(text_field(&marker, "workspace_id"), 32);
         hex(text_field(&marker, "connector_sha256"), 64);
         assert_eq!(
@@ -774,5 +792,570 @@ fn nonprivate_workspace_objects_are_refused_without_recovery() {
     );
     assert_eq!(after["dispatch_commits"], 0);
     assert_eq!(after["runs"], before["runs"]);
+    exit_session(&mut s);
+}
+
+fn dag_review_request(job: u32, attempt: u32, scenario: &str) -> Value {
+    serde_json::json!({"op":"review","job_id":job,"attempt":attempt,"scenario":scenario})
+}
+fn dag_assert_start(f: &Fixture, view: &Value) {
+    assert_eq!(view["dispatch_commits"], 0);
+    assert_eq!(view["active_slots"], 0);
+    assert_eq!(view["plan_sha256"], f.marker["graph_sha256"]);
+    hex(text_field(&f.marker, "graph_sha256"), 64);
+}
+fn dag_status(s: &mut Session, f: &Fixture, approved: bool) -> Value {
+    let response = s.request(&serde_json::json!({"op":"status"}));
+    event(&response, "status");
+    assert_eq!(response["graph_sha256"], f.marker["graph_sha256"]);
+    assert_eq!(response["handoff_approval_in_session"], approved);
+    assert_eq!(response["view"]["plan_sha256"], f.marker["graph_sha256"]);
+    response["view"].clone()
+}
+fn run_for_job(view: &Value, job: u32, attempt: u32) -> &Value {
+    view["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| {
+            run["binding"]["identity"]["job_id"] == job
+                && run["binding"]["identity"]["attempt"] == attempt
+        })
+        .expect("durable exact job attempt")
+}
+fn file_record(
+    f: &Fixture,
+    result: &Value,
+    reviewed: &Value,
+    view: &Value,
+    expected: &str,
+) -> (Value, Vec<u8>) {
+    event(result, "executed");
+    assert_eq!(result["process_spawned"], true);
+    assert_eq!(result["root_exit_observed"], true);
+    assert_eq!(result["cleanup_root_reaped"], true);
+    assert_eq!(
+        result["phase"],
+        serde_json::json!({"phase":"terminal","outcome":{"kind":"completed"}})
+    );
+    assert!(result["connector_error"].is_null());
+    assert!(result["artifact_error"].is_null());
+    let d = text_field(reviewed, "dispatch_id");
+    assert_eq!(result["dispatch_id"], d);
+    let r = &result["artifact"];
+    assert_eq!(r["relative_path"], format!("artifacts/{d}.json"));
+    let path = f.root.join("artifacts").join(format!("{d}.json"));
+    let meta = fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file() && !meta.file_type().is_symlink());
+    let b = fs::read(path).unwrap();
+    assert_eq!(r["bytes"], b.len());
+    assert_eq!(r["sha256"], awb_agent_contract::sha256(&b));
+    let record: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(record["format"], "awb-synthetic-text-result-v1");
+    assert_eq!(record["text"], expected);
+    assert_eq!(
+        r["content_sha256"],
+        awb_agent_contract::sha256(expected.as_bytes())
+    );
+    assert_eq!(record["content_sha256"], r["content_sha256"]);
+    let run = run_for_job(
+        view,
+        reviewed["job_id"].as_u64().unwrap() as u32,
+        reviewed["attempt"].as_u64().unwrap() as u32,
+    );
+    assert_eq!(run["binding"]["identity"], record["identity"]);
+    assert_eq!(run["phase"], result["phase"]);
+    assert_eq!(run["event_sha256"], record["event_sha256"]);
+    hex(text_field(&record, "event_sha256"), 64);
+    assert_eq!(
+        run["binding"]["graph"]["plan_sha256"],
+        f.marker["graph_sha256"]
+    );
+    assert_eq!(run["running_state_committed"], true);
+    (record, b)
+}
+fn dag_producer(
+    f: &Fixture,
+    s: &mut Session,
+    attempt: u32,
+    scenario: &str,
+    seq: u64,
+) -> (Value, Value, Value, Vec<u8>) {
+    let expected = match scenario {
+        "success" => "WORKBENCH_SYNTHETIC_OK",
+        "review_fail" => "WORKBENCH_SYNTHETIC_NEEDS_REVIEW",
+        _ => panic!("not a completed producer scenario"),
+    };
+    let reviewed = fresh(s, 1, attempt, scenario);
+    assert_eq!(reviewed["role"], "worker");
+    assert_eq!(reviewed["member_id"], "synthetic-producer");
+    assert_eq!(reviewed["depends"], serde_json::json!([]));
+    assert!(reviewed["handoff"].is_null());
+    assert_eq!(reviewed["graph_sha256"], f.marker["graph_sha256"]);
+    let result = s.request(&execute(&reviewed, CLIENT, seq));
+    let view = dag_status(s, f, false);
+    let (record, bytes) = file_record(f, &result, &reviewed, &view, expected);
+    let offer = &result["handoff_offer"];
+    assert_eq!(offer["name"], "result.txt");
+    assert_eq!(offer["reader"], "synthetic-reviewer");
+    assert_eq!(offer["session_only"], true);
+    assert_eq!(offer["producer"], record["identity"]);
+    assert_eq!(offer["producer"]["member_id"], "synthetic-producer");
+    assert_eq!(offer["producer"]["step"], "work");
+    assert_eq!(
+        offer["producer_launch_sha256"],
+        run_for_job(&view, 1, attempt)["binding"]["launch_sha256"]
+    );
+    assert_eq!(offer["producer_event_sha256"], record["event_sha256"]);
+    hex(text_field(offer, "producer_launch_sha256"), 64);
+    assert_eq!(offer["artifact"], result["artifact"]);
+    assert_eq!(
+        offer["content_sha256"],
+        awb_agent_contract::sha256(expected.as_bytes())
+    );
+    assert_eq!(offer["content_bytes"], expected.len());
+    assert_eq!(offer["preview_text"], expected);
+    assert_eq!(
+        run_for_job(&view, 1, attempt)["artifact_declaration"],
+        serde_json::json!({"name":"result.txt","bytes":expected.len(),"sha256":offer["content_sha256"]})
+    );
+    hex(text_field(offer, "approval_sha256"), 64);
+    assert_ne!(offer["approval_sha256"], reviewed["approval_sha256"]);
+    assert!(result["review_verdict"].is_null());
+    assert!(run_for_job(&view, 1, attempt)["binding"]["graph"]["predecessor"].is_null());
+    (reviewed, result, view, bytes)
+}
+fn approve_transfer(s: &mut Session, offer: &Value) -> Value {
+    let message = serde_json::json!({"op":"approve_handoff","approval_sha256":text_field(offer,"approval_sha256")});
+    let response = s.request(&message);
+    event(&response, "handoff_approved");
+    assert_eq!(response["process_spawned"], false);
+    assert_eq!(response["session_only"], true);
+    assert_eq!(response["replayed"], false);
+    let reference = response["reference"].clone();
+    assert_eq!(
+        reference["producer_dispatch_id"],
+        offer["producer"]["dispatch_id"]
+    );
+    assert_eq!(
+        reference["producer_work_sha256"],
+        offer["producer"]["work_sha256"]
+    );
+    assert_eq!(
+        reference["producer_launch_sha256"],
+        offer["producer_launch_sha256"]
+    );
+    assert_eq!(
+        reference["producer_event_sha256"],
+        offer["producer_event_sha256"]
+    );
+    assert_eq!(reference["sha256"], offer["content_sha256"]);
+    assert_eq!(reference["bytes"], offer["content_bytes"]);
+    assert_eq!(reference["key"]["name"], offer["name"]);
+    assert_eq!(reference["key"]["job_id"], 1);
+    assert_eq!(reference["key"]["attempt"], offer["producer"]["attempt"]);
+    assert_eq!(reference["producer"]["member_id"], "synthetic-producer");
+    assert_eq!(reference["sensitivity"], "public");
+    let again = s.request(&message);
+    event(&again, "handoff_approved");
+    assert_eq!(again["replayed"], true);
+    assert_eq!(again["process_spawned"], false);
+    assert_eq!(again["reference"], reference);
+    reference
+}
+fn dag_reviewer_review(s: &mut Session, f: &Fixture, reference: &Value) -> Value {
+    let reviewed = fresh(s, 2, 1, "success");
+    assert_eq!(reviewed["role"], "reviewer");
+    assert_eq!(reviewed["member_id"], "synthetic-reviewer");
+    assert_eq!(reviewed["depends"], serde_json::json!([1]));
+    assert_eq!(reviewed["handoff"], *reference);
+    assert_eq!(reviewed["graph_sha256"], f.marker["graph_sha256"]);
+    reviewed
+}
+fn dag_finish_reviewer(
+    f: &Fixture,
+    s: &mut Session,
+    reviewed: &Value,
+    offer: &Value,
+    reference: &Value,
+    seq: u64,
+    verdict: &str,
+) -> Value {
+    let message = execute(reviewed, CLIENT, seq);
+    let result = s.request(&message);
+    let view = dag_status(s, f, true);
+    assert_eq!(view["active_slots"], 0);
+    let v = &result["review_verdict"];
+    assert_eq!(v["verdict"], verdict);
+    assert_eq!(
+        v["reason"],
+        if verdict == "pass" {
+            "expected_marker"
+        } else {
+            "marker_mismatch"
+        }
+    );
+    assert_eq!(v["reviewed_artifact"], reference["key"]);
+    assert_eq!(v["producer"], offer["producer"]);
+    assert_eq!(v["producer_event_sha256"], offer["producer_event_sha256"]);
+    assert_eq!(v["producer_launch_sha256"], offer["producer_launch_sha256"]);
+    assert_eq!(v["reviewed_sha256"], offer["content_sha256"]);
+    let reviewer = run_for_job(&view, 2, 1);
+    assert_eq!(
+        reviewer["binding"]["identity"]["member_id"],
+        "synthetic-reviewer"
+    );
+    assert_eq!(reviewer["binding"]["identity"]["step"], "review");
+    assert_ne!(
+        reviewer["binding"]["identity"]["dispatch_id"],
+        offer["producer"]["dispatch_id"]
+    );
+    assert_eq!(reviewer["binding"]["graph"]["predecessor"], *reference);
+    assert!(reviewer["artifact_declaration"].is_null());
+    let producer = run_for_job(
+        &view,
+        1,
+        reference["key"]["attempt"].as_u64().unwrap() as u32,
+    );
+    assert_eq!(
+        producer["artifact_declaration"]["sha256"],
+        reference["sha256"]
+    );
+    assert_eq!(
+        producer["artifact_declaration"]["bytes"],
+        reference["bytes"]
+    );
+    assert_eq!(
+        producer["binding"]["identity"]["dispatch_id"],
+        reference["producer_dispatch_id"]
+    );
+    assert_eq!(
+        producer["binding"]["identity"]["work_sha256"],
+        reference["producer_work_sha256"]
+    );
+    assert_eq!(
+        producer["binding"]["launch_sha256"],
+        reference["producer_launch_sha256"]
+    );
+    assert_eq!(producer["event_sha256"], reference["producer_event_sha256"]);
+    assert!(result["handoff_offer"].is_null());
+    // The JSON text in the local result is itself typed-verdict JSON; verify
+    // its semantic equality and both artifact hashes, independent of map order.
+    let id = text_field(reviewed, "dispatch_id");
+    let p = f.root.join("artifacts").join(format!("{id}.json"));
+    let data = fs::read(p).unwrap();
+    let wrapper: Value = serde_json::from_slice(&data).unwrap();
+    let body = text_field(&wrapper, "text");
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), *v);
+    let (_, raw) = file_record(f, &result, reviewed, &view, body);
+    assert_eq!(data, raw);
+    let replay = s.request(&message);
+    event(&replay, "replayed");
+    assert_eq!(replay["process_spawned"], false);
+    assert_eq!(replay["dispatch_id"], id);
+    assert_eq!(dag_status(s, f, true), view);
+    assert_eq!(
+        fs::read(f.root.join("artifacts").join(format!("{id}.json"))).unwrap(),
+        data
+    );
+    view
+}
+
+#[test]
+fn fixed_dag_worker_then_independent_reviewer_requires_two_reviews_and_handoff() {
+    let f = Fixture::new_dag();
+    let (mut s, empty) = f.start();
+    dag_assert_start(&f, &empty);
+    refused(
+        &s.request(&dag_review_request(2, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(3, 1, "success")),
+        "invalid_graph_task",
+    );
+    refused(
+        &s.request(&dag_review_request(2, 1, "failed")),
+        "invalid_reviewer_scenario",
+    );
+    refused(&s.request(&serde_json::json!({"op":"review","job_id":1,"attempt":1,"scenario":"success","role":"reviewer"})),"invalid_command");
+    refused(&s.request(&serde_json::json!({"op":"review","job_id":2,"attempt":1,"scenario":"success","member_id":"synthetic-producer"})),"invalid_command");
+    refused(&s.request(&serde_json::json!({"op":"approve_handoff","approval_sha256":"0".repeat(64),"path":"dummy-sibling.txt"})),"invalid_command");
+    assert_eq!(dag_status(&mut s, &f, false), empty);
+    let (producer, first, after, bytes) = dag_producer(&f, &mut s, 1, "success", 1);
+    assert_eq!(after["dispatch_commits"], 1);
+    assert_eq!(after["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(f.artifacts().len(), 1);
+    let r = s.request(&execute(&producer, CLIENT, 1));
+    event(&r, "replayed");
+    assert_eq!(r["process_spawned"], false);
+    assert_eq!(dag_status(&mut s, &f, false), after);
+    refused(
+        &s.request(&dag_review_request(2, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(&s.request(&serde_json::json!({"op":"approve_handoff","approval_sha256":producer["approval_sha256"]})),"handoff_approval_mismatch");
+    refused(
+        &s.request(&dag_review_request(1, 2, "success")),
+        "attempt_not_available",
+    );
+    let offer = &first["handoff_offer"];
+    let ref_ = approve_transfer(&mut s, offer);
+    assert_eq!(
+        dag_status(&mut s, &f, true),
+        after,
+        "session-only handoff grants no launch"
+    );
+    let reviewed = dag_reviewer_review(&mut s, &f, &ref_);
+    assert_ne!(reviewed["approval_sha256"], producer["approval_sha256"]);
+    refused(
+        &s.request(&execute(&producer, CLIENT, 3)),
+        "approval_mismatch",
+    );
+    let view = dag_finish_reviewer(&f, &mut s, &reviewed, offer, &ref_, 3, "pass");
+    assert_eq!(view["dispatch_commits"], 2);
+    assert_eq!(view["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(f.artifacts().len(), 2);
+    let producer_path = f
+        .root
+        .join("artifacts")
+        .join(format!("{}.json", text_field(&producer, "dispatch_id")));
+    assert_eq!(fs::read(&producer_path).unwrap(), bytes);
+    exit_session(&mut s);
+    let (mut s, reopened) = f.start();
+    assert_eq!(reopened["runs"], view["runs"]);
+    assert_eq!(reopened["dispatch_commits"], 2);
+    assert_eq!(dag_status(&mut s, &f, false), reopened);
+    refused(
+        &s.request(
+            &serde_json::json!({"op":"approve_handoff","approval_sha256":offer["approval_sha256"]}),
+        ),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(1, 2, "success")),
+        "attempt_not_available",
+    );
+    refused(
+        &s.request(&dag_review_request(2, 2, "success")),
+        "attempt_not_available",
+    );
+    for seq in 1..=4 {
+        assert_eq!(receipt(&mut s, seq)["status"], "applied");
+    }
+    assert_eq!(f.artifacts().len(), 2);
+    assert_eq!(fs::read(producer_path).unwrap(), bytes);
+    exit_session(&mut s);
+}
+
+#[test]
+fn reviewer_negative_verdict_is_not_a_failed_process_or_new_work_authorization() {
+    let f = Fixture::new_dag();
+    let (mut s, empty) = f.start();
+    dag_assert_start(&f, &empty);
+    let (_, first, after, _) = dag_producer(&f, &mut s, 1, "review_fail", 1);
+    assert_eq!(after["dispatch_commits"], 1);
+    let offer = &first["handoff_offer"];
+    let reference = approve_transfer(&mut s, offer);
+    let reviewed = dag_reviewer_review(&mut s, &f, &reference);
+    let view = dag_finish_reviewer(&f, &mut s, &reviewed, offer, &reference, 3, "fail");
+    assert_eq!(view["dispatch_commits"], 2);
+    assert_eq!(f.artifacts().len(), 2);
+    refused(
+        &s.request(&dag_review_request(1, 2, "success")),
+        "attempt_not_available",
+    );
+    refused(
+        &s.request(&dag_review_request(2, 2, "success")),
+        "attempt_not_available",
+    );
+    exit_session(&mut s);
+}
+
+#[test]
+fn producer_failure_blocks_reviewer_until_explicit_successful_new_attempt() {
+    let f = Fixture::new_dag();
+    let (mut s, empty) = f.start();
+    dag_assert_start(&f, &empty);
+    let failed = fresh(&mut s, 1, 1, "failed");
+    let result = s.request(&execute(&failed, CLIENT, 1));
+    event(&result, "executed");
+    assert_eq!(result["process_spawned"], true);
+    assert_eq!(
+        result["phase"],
+        serde_json::json!({"phase":"terminal","outcome":{"kind":"failed","reason":"agent_error"}})
+    );
+    assert!(result["artifact"].is_null() && result["handoff_offer"].is_null());
+    let view = dag_status(&mut s, &f, false);
+    assert_eq!(view["dispatch_commits"], 1);
+    assert_eq!(view["active_slots"], 0);
+    assert!(f.artifacts().is_empty());
+    refused(
+        &s.request(&dag_review_request(2, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(1, 1, "success")),
+        "attempt_not_available",
+    );
+    let (_, first, after, _) = dag_producer(&f, &mut s, 2, "success", 3);
+    assert_eq!(after["dispatch_commits"], 2);
+    let offer = &first["handoff_offer"];
+    let reference = approve_transfer(&mut s, offer);
+    assert_eq!(reference["key"]["attempt"], 2);
+    let reviewed = dag_reviewer_review(&mut s, &f, &reference);
+    let finished = dag_finish_reviewer(&f, &mut s, &reviewed, offer, &reference, 5, "pass");
+    assert_eq!(finished["dispatch_commits"], 3);
+    assert_eq!(finished["runs"].as_array().unwrap().len(), 3);
+    assert_eq!(f.artifacts().len(), 2);
+    exit_session(&mut s);
+}
+
+#[test]
+fn unknown_producer_blocks_dependency_and_retry_across_restart() {
+    for (scenario, reason) in [
+        ("malformed", "protocol_violation"),
+        ("timeout", "timed_out"),
+    ] {
+        let f = Fixture::new_dag();
+        let (mut s, empty) = f.start();
+        dag_assert_start(&f, &empty);
+        let reviewed = fresh(&mut s, 1, 1, scenario);
+        let request = execute(&reviewed, CLIENT, 1);
+        let result = s.request(&request);
+        event(&result, "executed");
+        assert_eq!(result["process_spawned"], true);
+        assert_eq!(
+            result["phase"],
+            serde_json::json!({"phase":"unknown","reason":reason})
+        );
+        assert!(result["handoff_offer"].is_null() && result["artifact"].is_null());
+        let before = dag_status(&mut s, &f, false);
+        assert_eq!(before["dispatch_commits"], 1);
+        assert_eq!(before["active_slots"], 1);
+        refused(
+            &s.request(&dag_review_request(2, 1, "success")),
+            "handoff_unavailable",
+        );
+        refused(
+            &s.request(&dag_review_request(1, 2, "success")),
+            "attempt_not_available",
+        );
+        assert!(f.artifacts().is_empty());
+        exit_session(&mut s);
+        let (mut s, after) = f.start();
+        assert_eq!(after["runs"], before["runs"]);
+        assert_eq!(after["active_slots"], 1);
+        assert_eq!(after["dispatch_commits"], 1);
+        refused(&s.request(&request), "fresh_review_required");
+        refused(
+            &s.request(&dag_review_request(2, 1, "success")),
+            "handoff_unavailable",
+        );
+        refused(
+            &s.request(&dag_review_request(1, 2, "success")),
+            "attempt_not_available",
+        );
+        assert!(f.artifacts().is_empty());
+        exit_session(&mut s);
+    }
+}
+
+#[test]
+fn durable_producer_artifact_does_not_recreate_handoff_approval_after_restart() {
+    let f = Fixture::new_dag();
+    let (mut s, empty) = f.start();
+    dag_assert_start(&f, &empty);
+    let (producer, result, view, bytes) = dag_producer(&f, &mut s, 1, "success", 1);
+    let offer = &result["handoff_offer"];
+    let reference = approve_transfer(&mut s, offer);
+    let reviewed = dag_reviewer_review(&mut s, &f, &reference);
+    // Explicit handoff and reviewer approval exist only in this session.
+    exit_session(&mut s);
+    let (mut s, after) = f.start();
+    assert_eq!(after["runs"], view["runs"]);
+    assert_eq!(after["dispatch_commits"], 1);
+    assert_eq!(dag_status(&mut s, &f, false), after);
+    refused(
+        &s.request(
+            &serde_json::json!({"op":"approve_handoff","approval_sha256":offer["approval_sha256"]}),
+        ),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&execute(&reviewed, CLIENT, 3)),
+        "fresh_review_required",
+    );
+    refused(
+        &s.request(&dag_review_request(2, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(1, 2, "success")),
+        "attempt_not_available",
+    );
+    assert_eq!(receipt(&mut s, 3), serde_json::json!({"status":"unknown"}));
+    assert_eq!(receipt(&mut s, 4), serde_json::json!({"status":"unknown"}));
+    assert_eq!(f.artifacts().len(), 1);
+    let p = f
+        .root
+        .join("artifacts")
+        .join(format!("{}.json", text_field(&producer, "dispatch_id")));
+    assert_eq!(fs::read(p).unwrap(), bytes);
+    exit_session(&mut s);
+}
+
+#[test]
+fn handoff_checks_exact_private_artifact_before_approval_review_and_execute() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new_dag();
+    let (mut s, empty) = f.start();
+    dag_assert_start(&f, &empty);
+    let (producer, result, view, bytes) = dag_producer(&f, &mut s, 1, "success", 1);
+    let offer = &result["handoff_offer"];
+    let path = f
+        .root
+        .join("artifacts")
+        .join(format!("{}.json", text_field(&producer, "dispatch_id")));
+    let retained = f._sandbox.root.join("fixture-retained-original.json");
+    let dummy = f._sandbox.root.join("fixture-unrelated-sentinel.txt");
+    fs::write(&dummy, b"UNRELATED_SYNTHETIC_SENTINEL").unwrap();
+    let approve_req =
+        serde_json::json!({"op":"approve_handoff","approval_sha256":offer["approval_sha256"]});
+    // A missing or symlinked artifact is not an admissible handoff, even
+    // when the caller knows the hash of the original published result.
+    fs::rename(&path, &retained).unwrap();
+    refused(&s.request(&approve_req), "handoff_artifact_invalid");
+    symlink(&dummy, &path).unwrap();
+    refused(&s.request(&approve_req), "handoff_artifact_invalid");
+    fs::remove_file(&path).unwrap();
+    fs::rename(&retained, &path).unwrap();
+    fs::write(&path, b"test-only modified bytes").unwrap();
+    refused(&s.request(&approve_req), "handoff_artifact_invalid");
+    fs::write(&path, &bytes).unwrap();
+    assert_eq!(dag_status(&mut s, &f, false), view);
+    let reference = approve_transfer(&mut s, offer);
+    fs::write(&path, b"test-only changed after approval").unwrap();
+    refused(
+        &s.request(&dag_review_request(2, 1, "success")),
+        "handoff_artifact_invalid",
+    );
+    fs::write(&path, &bytes).unwrap();
+    let reviewed = dag_reviewer_review(&mut s, &f, &reference);
+    fs::write(&path, b"test-only changed after reviewer approval").unwrap();
+    let message = execute(&reviewed, CLIENT, 3);
+    refused(&s.request(&message), "handoff_artifact_invalid");
+    assert_eq!(receipt(&mut s, 3), serde_json::json!({"status":"unknown"}));
+    assert_eq!(receipt(&mut s, 4), serde_json::json!({"status":"unknown"}));
+    assert_eq!(dag_status(&mut s, &f, true), view);
+    assert_eq!(fs::read(&dummy).unwrap(), b"UNRELATED_SYNTHETIC_SENTINEL");
+    // Exact restoration of the test-owned artifact permits the already
+    // reviewed request; the earlier deterministic denial consumed no keys.
+    fs::write(&path, &bytes).unwrap();
+    let completed = dag_finish_reviewer(&f, &mut s, &reviewed, offer, &reference, 3, "pass");
+    assert_eq!(completed["dispatch_commits"], 2);
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read(dummy).unwrap(), b"UNRELATED_SYNTHETIC_SENTINEL");
+    assert_eq!(f.artifacts().len(), 2);
     exit_session(&mut s);
 }

@@ -1,11 +1,12 @@
 //! Local synthetic text result, written only after terminal ledger CAS.
 //! Separate from contract-approved agent artifact/handoff, which is not
 //! available on this text-only fixture route. No arbitrary path from child.
+use crate::workspace::private_owned;
 use awb_agent_contract::{DispatchIdentity, sha256};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::Path,
 };
 #[derive(Serialize)]
@@ -73,13 +74,8 @@ pub(crate) fn publish(
             "invalid bounded synthetic result",
         ));
     }
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsafe artifact root",
-        ));
-    }
+    private_owned(dir, true)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "unsafe artifact root"))?;
     let content_sha256 = sha256(text.as_bytes());
     let record = LocalArtifact {
         format: "awb-synthetic-text-result-v1",
@@ -115,4 +111,88 @@ pub(crate) fn publish(
         bytes: bytes.len(),
         content_sha256,
     })
+}
+
+// The local JSON is an immutable published result wrapper, not itself a grant.
+// Read only the path deterministically derived from the verified dispatch; no
+// user-supplied path, raw file-content authority or post-restart approval
+// reconstruction. Compare exact receipt bytes/hash and logical result content.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalArtifactRead {
+    format: String,
+    identity: DispatchIdentity,
+    event_sha256: String,
+    content_sha256: String,
+    text: String,
+}
+pub(crate) fn read_verified(
+    dir: &Path,
+    receipt: &ArtifactReceipt,
+    identity: &DispatchIdentity,
+    event_sha256: &str,
+) -> io::Result<String> {
+    const MAX_FILE: usize = 64 * 1024;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid immutable synthetic artifact",
+        )
+    };
+    if !valid_hex(&identity.dispatch_id, 32)
+        || !valid_hex(event_sha256, 64)
+        || !valid_hex(&receipt.sha256, 64)
+        || !valid_hex(&receipt.content_sha256, 64)
+        || receipt.bytes == 0
+        || receipt.bytes > MAX_FILE
+    {
+        return Err(invalid());
+    }
+    let name = format!("{}.json", identity.dispatch_id);
+    if receipt.relative_path != format!("artifacts/{name}") {
+        return Err(invalid());
+    }
+    private_owned(dir, true).map_err(|_| invalid())?;
+    let path = dir.join(name);
+    private_owned(&path, false).map_err(|_| invalid())?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = options.open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() || meta.len() != receipt.bytes as u64 {
+        return Err(invalid());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid is a syscall with no memory arguments.
+        if meta.nlink() != 1
+            || meta.mode() & 0o7777 != 0o600
+            || meta.uid() != unsafe { libc::geteuid() }
+        {
+            return Err(invalid());
+        }
+    }
+    let mut bytes = Vec::with_capacity(receipt.bytes);
+    f.take((MAX_FILE + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() != receipt.bytes || sha256(&bytes) != receipt.sha256 {
+        return Err(invalid());
+    }
+    let parsed: LocalArtifactRead = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if parsed.format != "awb-synthetic-text-result-v1"
+        || parsed.identity != *identity
+        || parsed.event_sha256 != event_sha256
+        || parsed.content_sha256 != receipt.content_sha256
+        || parsed.text.is_empty()
+        || parsed.text.len() > 8192
+        || sha256(parsed.text.as_bytes()) != parsed.content_sha256
+    {
+        return Err(invalid());
+    }
+    Ok(parsed.text)
 }

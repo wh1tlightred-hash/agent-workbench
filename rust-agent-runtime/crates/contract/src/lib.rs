@@ -5,8 +5,11 @@
 //! The catalog tracks in-memory grants and immutable text/artifact records.
 #![forbid(unsafe_code)]
 mod artifacts;
+mod graph;
 mod wire;
 use artifacts::artifact_lineage;
+pub use graph::{FixedReviewGraph, REVIEWER_JOB, WORKER_JOB};
+use ring::digest::{Context, SHA256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -423,6 +426,8 @@ pub struct CompletionReceipt {
     catalog: Arc<()>,
     revision: u64,
     identity: DispatchIdentity,
+    launch_sha256: String,
+    event_sha256: String,
     artifacts: BTreeMap<String, Declaration>,
     inherited_sources: Vec<SourceRef>,
     upstream_artifacts: Vec<ArtifactKey>,
@@ -431,6 +436,19 @@ pub struct CompletionReceipt {
 impl CompletionReceipt {
     pub fn identity(&self) -> &DispatchIdentity {
         &self.identity
+    }
+    pub fn launch_sha256(&self) -> &str {
+        &self.launch_sha256
+    }
+    pub fn event_sha256(&self) -> &str {
+        &self.event_sha256
+    }
+    /// Metadata only from the actual accepted completion declaration. This
+    /// does not expose bytes, reopen a receipt, or grant a reader access.
+    pub fn artifact_declaration(&self, name: &str) -> Option<(u64, &str)> {
+        self.artifacts
+            .get(name)
+            .map(|a| (a.bytes, a.sha256.as_str()))
     }
 }
 pub struct RunReport {
@@ -449,6 +467,7 @@ impl RunReport {
 pub struct EventGate {
     identity: DispatchIdentity,
     launch_sha256: String,
+    event_hash: Context,
     catalog: Arc<()>,
     revision: u64,
     manifest: CapabilityManifest,
@@ -481,6 +500,7 @@ impl EventGate {
         Self {
             identity: e.identity.clone(),
             launch_sha256: e.launch_sha256.clone(),
+            event_hash: Context::new(&SHA256),
             catalog,
             revision,
             manifest: e.connector.capabilities.clone(),
@@ -501,6 +521,11 @@ impl EventGate {
         let r = self.admit(line);
         if r.is_err() {
             self.poisoned = true;
+        } else {
+            // Same unambiguous framing as the durable ledger. A terminal
+            // receipt cannot claim another dispatch's accepted event stream.
+            self.event_hash.update(&(line.len() as u64).to_be_bytes());
+            self.event_hash.update(line);
         }
         r
     }
@@ -598,6 +623,8 @@ impl EventGate {
                 catalog: self.catalog,
                 revision: self.revision,
                 identity: self.identity,
+                launch_sha256: self.launch_sha256,
+                event_sha256: wire::digest_hex(self.event_hash.finish().as_ref()),
                 artifacts: self.artifacts,
                 inherited_sources: self.inherited_sources,
                 upstream_artifacts: self.upstream_artifacts,
