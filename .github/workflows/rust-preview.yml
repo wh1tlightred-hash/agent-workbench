@@ -1,0 +1,44 @@
+name: Rust preview checks
+
+on:
+  push:
+    paths:
+      - 'rust-workbench/**'
+      - '.github/workflows/rust-preview.yml'
+  pull_request:
+    paths:
+      - 'rust-workbench/**'
+      - '.github/workflows/rust-preview.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-preview:
+    name: Test preview on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: rust-workbench
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Tool versions
+        run: |
+          rustc --version
+          cargo --version
+          python --version
+      - name: Test core with locked dependencies
+        run: cargo test --locked
+      - name: Build the preview CLI
+        run: cargo build --locked
+      - name: Offline HTTP lifecycle and restart
+        run: python tests/http_smoke.py
