@@ -35,6 +35,8 @@
 
 设计依据是 [OpenClaw 的网关、能力和会话参考](rust-openclaw-reference.md)与 [Hermes 的委派、记忆及技能参考](rust-hermes-reference.md)。两者提供设计思路，不作为本程序运行依赖。
 
-**第二阶段已完成：**在本机预览接通团队编辑、三种派工、里程碑手工管理及持久化。
+**第二阶段已完成：**在本机预览接通团队编辑、三种派工、里程碑手工管理及持久化。[Windows 11 真机 EXE + Chrome 验收](rust-windows-qa.md)已通过；不等同于完整 Windows 原生桌面版。
+
+**第三阶段核心：**增加可序列化执行状态机与幂等命令，以及人工审批、不可变版本和明确输入的 [工作流模板](rust-workbench/src/workflows.rs)；执行状态机见 [execution.rs](rust-workbench/src/execution.rs)。目前均为独立库级能力，需接入持久化执行器与界面。现有 HTTP 入口已采用与传输无关的 [Service](rust-workbench/src/service.rs) 请求处理层，作为 Windows 本地 IPC 的复用基础。桌面迁移建议见 [Tauri 宿主设计](rust-desktop-plan.md)。
 
 **下一张工作单：**把“指定小组 → 两份独立产物 → 外组复核 → 负责人汇总 → 退回单项”转成一份不含真实资料的双语言 fixture，先让旧版测试通过，再在 Rust 上复现。这一步能直接揭示哪些是已迁移业务行为，哪些仍只是界面演示。

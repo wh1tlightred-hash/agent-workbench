@@ -79,7 +79,7 @@ def browser_exercise(binary, executable=None, screenshot=None):
                 added.get_by_label("提示词（选填）", exact=True).fill("只做离线演示")
                 worker = cards.nth(1)
                 worker.get_by_label("小组（选填）", exact=True).fill("试验组")
-                worker.get_by_label("复核者", exact=True).select_option("浏览器评审员")
+                worker.locator('select[data-reviewer-index="1"]').select_option("浏览器评审员")
                 data = write(page, "/api/team", lambda: page.locator("#save-team").click())
                 require(data["team_config"]["name"] == "浏览器协作演示", "Team name not saved")
                 require(data["team_config"]["parallelism"] == 3, "Parallelism not saved")

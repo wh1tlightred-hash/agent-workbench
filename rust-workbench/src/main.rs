@@ -1,11 +1,9 @@
 use agent_workbench::{
     legacy,
-    milestones::{Edit, Milestone},
+    service::{MutationRoute, apply_json},
     store::Store,
-    team::Team,
-    workspace::{Workspace, load_workspace, transact},
+    workspace::{Workspace, load_workspace},
 };
-use serde::Deserialize;
 use std::{
     io::Read,
     path::PathBuf,
@@ -13,8 +11,6 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
-const MAX_BODY: usize = 32 * 1024;
-const MAX_TEAM_BODY: usize = 1536 * 1024;
 fn json_error(message: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({"error":message})).expect("JSON string")
 }
@@ -52,44 +48,6 @@ fn get_header<'a>(req: &'a Request, key: &str) -> Option<&'a str> {
     Some(first.value.as_str())
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct NewGoal {
-    title: String,
-    mode: Option<String>,
-    group: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RunDemo {
-    goal_id: u32,
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Decision {
-    id: u32,
-    decision: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TeamRequest {
-    team: Team,
-    expected_version: Option<u32>,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum MilestoneRequest {
-    Upsert {
-        expected_version: u32,
-        item: Milestone,
-    },
-    Remove {
-        expected_version: u32,
-        id: u32,
-    },
-}
 fn now_ms() -> Result<i64, String> {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -135,11 +93,11 @@ fn route(mut req: Request, store: &mut Store, state: &mut Workspace, authority: 
                 Err(_) => error(req, 500, "Unable to serialize state"),
             };
         }
-        (
-            &Method::Post,
-            "/api/goals" | "/api/demo/run" | "/api/approvals" | "/api/team" | "/api/milestones",
-        ) => (),
+        (&Method::Post, _) if MutationRoute::from_path(&url).is_some() => (),
         _ => return error(req, 404, "Not found"),
+    };
+    let Some(mutation) = MutationRoute::from_path(&url) else {
+        return error(req, 404, "Not found");
     };
     // No CORS, remote binding, or cross-origin mutations; this is a demo only.
     let expected = format!("http://{authority}");
@@ -158,11 +116,7 @@ fn route(mut req: Request, store: &mut Store, state: &mut Workspace, authority: 
     {
         return error(req, 415, "Content-Type must be application/json");
     }
-    let max_body = if url == "/api/team" {
-        MAX_TEAM_BODY
-    } else {
-        MAX_BODY
-    };
+    let max_body = mutation.max_body();
     if req.body_length().is_some_and(|n| n > max_body) {
         return error(req, 413, "Request body too large");
     }
@@ -178,69 +132,21 @@ fn route(mut req: Request, store: &mut Store, state: &mut Workspace, authority: 
     if body.len() > max_body {
         return error(req, 413, "Request body too large");
     }
-    let result = match url.as_str() {
-        "/api/goals" => serde_json::from_slice::<NewGoal>(&body)
-            .map_err(|_| "Invalid goal request".into())
-            .and_then(|v| {
-                transact(store, state, |s| {
-                    match (v.mode.as_deref(), v.group.as_deref()) {
-                        (None, None) => s.add_goal(&v.title).map(|_| ()),
-                        (Some(mode), group) => {
-                            s.add_goal_with_mode(&v.title, mode, group).map(|_| ())
-                        }
-                        _ => Err("group requires dispatch mode".into()),
-                    }
-                })
-            }),
-        "/api/demo/run" => serde_json::from_slice::<RunDemo>(&body)
-            .map_err(|_| "Invalid demo request".into())
-            .and_then(|v| transact(store, state, |s| s.run_demo(v.goal_id))),
-        "/api/approvals" => serde_json::from_slice::<Decision>(&body)
-            .map_err(|_| "Invalid approval request".into())
-            .and_then(|v| transact(store, state, |s| s.decide(v.id, &v.decision))),
-        "/api/team" => serde_json::from_slice::<TeamRequest>(&body)
-            .map_err(|_| "Invalid team request".into())
-            .and_then(|v| {
-                transact(store, state, |s| {
-                    s.configure_team_at(v.team, v.expected_version.unwrap_or(s.team_version))
-                })
-            }),
-        "/api/milestones" => serde_json::from_slice::<MilestoneRequest>(&body)
-            .map_err(|_| "Invalid milestone request".into())
-            .and_then(|v| {
-                let ts = now_ms()?;
-                transact(store, state, |s| match v {
-                    MilestoneRequest::Upsert {
-                        expected_version,
-                        item,
-                    } => {
-                        if item.source_job != 0 || item.source_row != 0 || item.recheck {
-                            return Err("不能伪造里程碑来源或复核标记".into());
-                        }
-                        s.edit_milestone(expected_version, Edit::Upsert(&item), ts)
-                    }
-                    MilestoneRequest::Remove {
-                        expected_version,
-                        id,
-                    } => s.edit_milestone(expected_version, Edit::Remove(id), ts),
-                })
-            }),
-        _ => unreachable!(),
+    let ts = if mutation == MutationRoute::MilestoneEdit {
+        match now_ms() {
+            Ok(value) => value,
+            Err(e) => return error(req, 400, &e),
+        }
+    } else {
+        0
     };
+    let result = apply_json(store, state, mutation, &body, ts);
     match result {
         Ok(()) => match serde_json::to_vec(&state) {
             Ok(b) => respond(req, 200, JSON, b),
             Err(_) => error(req, 500, "Unable to serialize state"),
         },
-        Err(e) => error(
-            req,
-            if e.starts_with("另一实例已更新") || e.contains("StaleVersion") {
-                409
-            } else {
-                400
-            },
-            &e,
-        ),
+        Err(e) => error(req, e.status_code(), e.message()),
     }
 }
 fn usage() -> String {

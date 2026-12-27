@@ -400,6 +400,7 @@
       const prompt = editableField("提示词（选填）", m.prompt, 3000, v => { m.prompt = v; }, true);
       const reviewer = dom("select");
       reviewer.dataset.reviewerIndex = i;
+      reviewer.setAttribute("aria-label", "复核者");
       reviewer.addEventListener("change", () => { m.reviewer = reviewer.value; });
       add(card, add(dom("div","edit-member-heading"), dom("h3","","成员 " + (i+1)), remove),
         add(dom("div","fields member-fields"), name.field, role.field, group.field,

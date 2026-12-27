@@ -1,6 +1,6 @@
 # Agent Workbench · Rust
 
-**v0.4.0-alpha.2 · 离线开发预览**
+**v0.4.0-alpha.3 · 离线开发预览**
 
 原 v0.3.0 的 C# / WPF 版本保留在 `main`。Rust 迁移不覆盖旧应用、数据和历史。当前实现是可在浏览器本机运行的原生 Rust 后端预览，尚不是 Windows 桌面正式版，也不是全量功能替换。
 
@@ -26,7 +26,8 @@ Windows 下可执行 `target\release\agent-workbench.exe serve --port 12789 --db
 - Rust DAG 调度器支持就绪选择、并发上限、暂停、停止、重试、取消后过期执行结果及中断恢复等库级能力；演示界面并不会真实并发请求模型。
 - SQLite 事务与版本校验保护快照，重启后可恢复演示记录；权限政策模块单独验证项目、成员、任务、源资料、预算和一次性租约。
 - 项目计划可创建、编辑、删除里程碑，关联目标、设置日期与前置依赖、状态、依据、阻塞原因；改期会提示后继复核，过时编辑、循环依赖和伪造来源会被拒绝。
-- 资料来源权限和 UTF-16 上下文预算已有 Rust 库级实现；本地记忆/技能模块仍是独立内存组件，需要后续接入持久化及入口。
+- 传输无关的服务层统一处理目标、派工、验收、团队及里程碑指令；目前由本机 HTTP 预览调用，为原生桌面宿主复用做准备。
+- 资料来源权限、UTF-16 上下文预算、可审查的记忆/技能卡、版本化工作流模板、幂等执行状态机已有独立 Rust 库级实现；仍需接入持久化执行器和界面，不授权外部工具。
 - 原版备份预检（仅清点，不迁移、不改变文件，不复制密钥）：
 
 ```sh
@@ -43,6 +44,6 @@ cargo run --release --locked -- legacy-preview /path/to/checkpointed-legacy-back
 
 - [原版兼容与迁移审计](../rust-migration-audit.md)
 - [OpenClaw 参考](../rust-openclaw-reference.md) · [Hermes 参考](../rust-hermes-reference.md)
-- [持续迭代路线图](../rust-roadmap.md)
+- [持续迭代路线图](../rust-roadmap.md) · [Windows 原生宿主迁移方案](../rust-desktop-plan.md) · [alpha.2 Windows 实机验收](../rust-windows-qa.md)
 - [性能测量计划和复跑说明](../rust-performance-plan.md)
 - GitHub Actions 在 Linux 与 Windows 验证锁定依赖的 Rust 编译、单元测试、HTTP 生命周期、团队及里程碑集成。真实服务与用户资料不进入 CI。
