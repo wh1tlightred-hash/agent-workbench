@@ -4,14 +4,13 @@ import argparse
 import errno
 import http.client
 import os
-import sqlite3
 import subprocess
 import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from execution_integration import command, goal, jobs, revision, state
+from execution_integration import command, goal, jobs, revision, state, read_committed
 from http_smoke import Client, assert_host_denied, free_port, require, running, semantic_state
 
 PATH_DENIED = ("unsafe or unrecognized workspace database/lock path",)
@@ -20,8 +19,7 @@ PATH_DENIED = ("unsafe or unrecognized workspace database/lock path",)
 def committed(db):
     # Include the exact private ledger-bearing snapshot bytes: public API
     # state alone cannot show whether a denied startup wrote recovery.
-    with sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True) as conn:
-        row = conn.execute("SELECT revision,payload FROM workbench_snapshot WHERE id=1").fetchone()
+    row = read_committed(db)
     require(row is not None, "Expected committed synthetic snapshot")
     return row
 

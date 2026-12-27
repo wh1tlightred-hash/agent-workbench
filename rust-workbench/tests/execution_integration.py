@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline durable command acceptance using only a disposable local database."""
 import argparse,json,os,sqlite3,tempfile
+from contextlib import closing
 from pathlib import Path
 from http_smoke import require,running,semantic_state
 
@@ -8,11 +9,54 @@ ROUTE="/api/execution"
 def state(c):return c.data("GET","/api/state")
 def goal(s,g):return next(x for x in s["goals"] if x["id"]==g)
 def jobs(s,g,phase):return [j for j in goal(s,g)["jobs"] if j["state"]==phase]
+def read_committed(db, *, connect=sqlite3.connect):
+    # Connection.__exit__ manages transactions, not the connection lifetime.
+    # Windows refuses to remove a fixture DB while any SQLite reader remains.
+    # Copy the (int, bytes) row and close BOTH reader and cursor immediately.
+    with closing(connect(db.resolve().as_uri()+"?mode=ro",uri=True)) as conn:
+        with closing(conn.execute("SELECT revision,payload FROM workbench_snapshot WHERE id=1")) as cursor:
+            return cursor.fetchone()
+
 def revision(db,s):
-    with sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True) as conn:
-        row=conn.execute("SELECT revision,payload FROM workbench_snapshot WHERE id=1").fetchone()
+    row=read_committed(db)
     require(row and semantic_state(json.loads(row[1]))==semantic_state(s),"Acknowledged state not durable")
     return row[0]
+
+def reader_lifetime_regression():
+    # Deterministic even on Unix, where unlinking an open DB succeeds.
+    # Retain an external reference to each real connection and assert that
+    # the helper closed it on success AND if the query raises an exception.
+    with tempfile.TemporaryDirectory(prefix="awb-reader-lifetime-") as temp:
+        db=Path(temp)/"reader.sqlite"
+        with closing(sqlite3.connect(db)) as setup:
+            with closing(setup.execute("CREATE TABLE workbench_snapshot(id,revision,payload)")):
+                pass
+            with closing(setup.execute("INSERT INTO workbench_snapshot VALUES (1,7,?)", (b"{}",))):
+                pass
+            setup.commit()
+        for query_fails in (False,True):
+            if query_fails:
+                with closing(sqlite3.connect(db)) as setup:
+                    with closing(setup.execute("DROP TABLE workbench_snapshot")):
+                        pass
+                    setup.commit()
+            reader=sqlite3.connect(db.resolve().as_uri()+"?mode=ro",uri=True)
+            try:
+                try:
+                    row=read_committed(db,connect=lambda *_args,**_kwargs:reader)
+                except sqlite3.OperationalError:
+                    require(query_fails,"Unexpected SQLite read failure")
+                else:
+                    require(not query_fails and row==(7,b"{}"),"Unexpected fixture snapshot")
+                try:
+                    cursor=reader.execute("SELECT 1")
+                except sqlite3.ProgrammingError:
+                    pass
+                else:
+                    cursor.close()
+                    raise AssertionError("Read-only snapshot connection was not closed")
+            finally:
+                reader.close()
 def command(c,db,g,action,**args):
     before=state(c);ex=goal(before,g)["execution"]
     body={"goal_id":g,"command_id":1 if ex is None else ex["lastCommandId"]+1,"action":action,**args}
@@ -82,4 +126,5 @@ def exercise(binary):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary",type=Path,default=Path(__file__).resolve().parents[1]/"target"/"debug"/("agent-workbench.exe" if os.name=="nt" else "agent-workbench"))
+    reader_lifetime_regression()
     exercise(p.parse_args().binary.resolve(strict=True))

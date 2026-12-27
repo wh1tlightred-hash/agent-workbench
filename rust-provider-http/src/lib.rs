@@ -353,8 +353,8 @@ mod tests {
     };
     use serde_json::{Value, json};
     use std::{
-        io::{Read, Write},
-        net::TcpListener,
+        io::{self, Read, Write},
+        net::{TcpListener, TcpStream},
         sync::{
             Arc, Mutex,
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -580,25 +580,34 @@ mod tests {
         identity: bool,
         context_ok: bool,
     }
-    fn receive(stream: &mut impl Read) -> Option<Seen> {
+    // Synthetic fixture diagnostics contain only a static stage and portable
+    // I/O error kind. Never capture raw headers, bodies or TLS error messages.
+    type FixtureIssue = (&'static str, Option<io::ErrorKind>);
+    fn receive(stream: &mut impl Read) -> std::result::Result<Seen, FixtureIssue> {
         let mut header_buf = Vec::new();
         let mut byte = [0; 1];
         while !header_buf.ends_with(b"\r\n\r\n") {
-            if header_buf.len() >= 32768 || stream.read_exact(&mut byte).is_err() {
-                return None;
+            if header_buf.len() >= 32768 {
+                return Err(("header-limit", None));
             }
+            stream
+                .read_exact(&mut byte)
+                .map_err(|e| ("read-header", Some(e.kind())))?;
             header_buf.push(byte[0]);
         }
-        let head = std::str::from_utf8(&header_buf).ok()?;
+        let head = std::str::from_utf8(&header_buf).map_err(|_| ("header-format", None))?;
         let mut lines = head.split("\r\n");
-        let post_ok = lines.next()?.eq("POST /v1/chat/completions HTTP/1.1");
+        let post_ok = lines
+            .next()
+            .ok_or(("missing-start-line", None))?
+            .eq("POST /v1/chat/completions HTTP/1.1");
         let mut auth_count = 0;
         let mut auth_ok = false;
         let mut replacement_auth_ok = false;
         let mut length = None;
         let mut identity = false;
         for line in lines.filter(|s| !s.is_empty()) {
-            let (name, value) = line.split_once(':')?;
+            let (name, value) = line.split_once(':').ok_or(("header-format", None))?;
             let value = value.trim();
             if name.eq_ignore_ascii_case("authorization") {
                 auth_count += 1;
@@ -612,15 +621,17 @@ mod tests {
                 identity = value.eq_ignore_ascii_case("identity");
             }
         }
-        let len = length?;
+        let len = length.ok_or(("missing-content-length", None))?;
         if len > 32768 {
-            return None;
+            return Err(("body-limit", None));
         }
         let mut body = vec![0; len];
-        stream.read_exact(&mut body).ok()?;
+        stream
+            .read_exact(&mut body)
+            .map_err(|e| ("read-body", Some(e.kind())))?;
         let text = String::from_utf8_lossy(&body);
         let key_in_body = text.contains(DUMMY_SECRET) || text.contains(REPLACEMENT_SECRET);
-        let value: Value = serde_json::from_slice(&body).ok()?;
+        let value: Value = serde_json::from_slice(&body).map_err(|_| ("body-format", None))?;
         let model_ok = value["model"] == "synthetic-model";
         let expected = prepared(&synthetic_catalog(), 1);
         let context_ok = value["messages"].as_array().is_some_and(|messages| {
@@ -633,7 +644,7 @@ mod tests {
                 && value["stream"] == false
                 && value["max_tokens"] == 16
         });
-        Some(Seen {
+        Ok(Seen {
             post_ok,
             auth_count,
             auth_ok,
@@ -646,9 +657,26 @@ mod tests {
     }
     trait ReadWrite: Read + Write {}
     impl<T: Read + Write> ReadWrite for T {}
+
+    fn configure_mock_stream(stream: &TcpStream) {
+        // The listener is nonblocking so the test thread can shut down
+        // promptly. Winsock accept inherits the listener's socket properties;
+        // Linux accept need not inherit O_NONBLOCK. Normalize the accepted
+        // stream before using synchronous Read/Write (including Rustls).
+        // Read/write timeouts bound the blocking I/O; setting a timeout alone
+        // does not turn off nonblocking mode.
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+    }
     struct Server {
         address: SocketAddr,
         seen: Arc<Mutex<Vec<Seen>>>,
+        issues: Arc<Mutex<Vec<FixtureIssue>>>,
         connections: Arc<AtomicUsize>,
         stop: Arc<AtomicBool>,
         handle: Option<thread::JoinHandle<()>>,
@@ -662,6 +690,8 @@ mod tests {
             let done = stop.clone();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let records = seen.clone();
+            let issues = Arc::new(Mutex::new(Vec::new()));
+            let errors = issues.clone();
             let connections = Arc::new(AtomicUsize::new(0));
             let active = connections.clone();
             let handle = thread::spawn(move || {
@@ -669,30 +699,41 @@ mod tests {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             active.fetch_add(1, Ordering::AcqRel);
-                            stream
-                                .set_read_timeout(Some(Duration::from_secs(2)))
-                                .unwrap();
-                            stream
-                                .set_write_timeout(Some(Duration::from_secs(1)))
-                                .unwrap();
+                            configure_mock_stream(&stream);
                             let mut stream: Box<dyn ReadWrite> = if let Some(conf) = &tls {
                                 let conn = rustls::ServerConnection::new(conf.clone()).unwrap();
                                 Box::new(rustls::StreamOwned::new(conn, stream))
                             } else {
                                 Box::new(stream)
                             };
-                            if let Some(record) = receive(&mut stream) {
-                                records.lock().unwrap().push(record);
-                                for (delay, bytes) in &steps {
-                                    let until = Instant::now() + *delay;
-                                    while !done.load(Ordering::Acquire) && Instant::now() < until {
-                                        thread::sleep(Duration::from_millis(3));
+                            match receive(&mut stream) {
+                                Ok(record) => {
+                                    records.lock().unwrap().push(record);
+                                    for (delay, bytes) in &steps {
+                                        let until = Instant::now() + *delay;
+                                        while !done.load(Ordering::Acquire)
+                                            && Instant::now() < until
+                                        {
+                                            thread::sleep(Duration::from_millis(3));
+                                        }
+                                        if done.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        if let Err(e) =
+                                            stream.write_all(bytes).and_then(|()| stream.flush())
+                                        {
+                                            let mut issues = errors.lock().unwrap();
+                                            if issues.len() < 16 {
+                                                issues.push(("write-reply", Some(e.kind())));
+                                            }
+                                            break;
+                                        }
                                     }
-                                    if done.load(Ordering::Acquire)
-                                        || stream.write_all(bytes).is_err()
-                                        || stream.flush().is_err()
-                                    {
-                                        break;
+                                }
+                                Err(issue) => {
+                                    let mut issues = errors.lock().unwrap();
+                                    if issues.len() < 16 {
+                                        issues.push(issue);
                                     }
                                 }
                             }
@@ -700,13 +741,20 @@ mod tests {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(3))
                         }
-                        Err(_) => break,
+                        Err(e) => {
+                            let mut issues = errors.lock().unwrap();
+                            if issues.len() < 16 {
+                                issues.push(("accept", Some(e.kind())));
+                            }
+                            break;
+                        }
                     }
                 }
             });
             Self {
                 address,
                 seen,
+                issues,
                 connections,
                 stop,
                 handle: Some(handle),
@@ -720,6 +768,14 @@ mod tests {
         }
         fn count(&self) -> usize {
             self.connections.load(Ordering::Acquire)
+        }
+        fn expect_response(
+            &self,
+            response: std::result::Result<TextResponse, Failure>,
+        ) -> TextResponse {
+            response.unwrap_or_else(|failure| {
+                panic!("synthetic transport failed: {failure:?}; connections: {}; fixture issues: {:?}",self.count(),self.issues.lock().unwrap())
+            })
         }
         fn assert_single_secret_delivery(&self) {
             let seen = self.seen.lock().unwrap();
@@ -743,9 +799,76 @@ mod tests {
         }
     }
     #[test]
+    fn configure_mock_stream_normalizes_nonblocking_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        // Force the inherited Winsock-style state on every platform. No data
+        // is written until after the reader attempts to read. Without explicit
+        // normalization this can fail with WouldBlock instead of waiting.
+        accepted.set_nonblocking(true).unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            accepted.read_exact(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        configure_mock_stream(&accepted);
+        let writer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            client.write_all(b"x").unwrap();
+        });
+        assert!(accepted.read_exact(&mut byte).is_ok());
+        writer.join().unwrap();
+        assert_eq!(byte, [b'x']);
+    }
+    #[test]
+    fn accepted_mock_connection_waits_for_delayed_request_bytes() {
+        let server = Server::http(ok_response());
+        let mut client = TcpStream::connect(server.address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let start = Instant::now();
+        while server.count() == 0 && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(server.count(), 1);
+        // The server has accepted this socket but has not received an HTTP
+        // request. A blocking reader must tolerate the normal idle interval.
+        thread::sleep(Duration::from_millis(100));
+        let expected = prepared(&synthetic_catalog(), 1);
+        let body = serde_json::to_vec(&json!({
+            "model": "synthetic-model",
+            "stream": false,
+            "max_tokens": 16,
+            "messages": [
+                {"role":"system","content":"synthetic"},
+                {"role":"user","content":expected.payload()}
+            ]
+        }))
+        .unwrap();
+        let header = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            server.address,
+            DUMMY_SECRET,
+            body.len(),
+        );
+        assert!(client.write_all(header.as_bytes()).is_ok());
+        // Delay the entity body separately; mock read_exact must also wait.
+        thread::sleep(Duration::from_millis(30));
+        assert!(client.write_all(&body).is_ok());
+        let mut response = Vec::new();
+        assert!(client.read_to_end(&mut response).is_ok());
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        server.assert_single_secret_delivery();
+    }
+    #[test]
     fn direct_http_synthetic_and_bearer_only_to_exact_literal_peer() {
         let server = Server::http(ok_response());
-        let response = invoke(&server.endpoint("http"), 128, 3).unwrap();
+        let response = server.expect_response(invoke(&server.endpoint("http"), 128, 3));
         assert_eq!(response.text(), "synthetic-ok");
         server.assert_single_secret_delivery();
         assert!(!format!("{response:?}").contains(DUMMY_SECRET));
@@ -1010,16 +1133,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            invoke_api(
-                &mut p,
-                &plan,
-                16,
-                &fresh,
-                &mut HttpTransport::new(),
-                &Cancellation::new()
-            )
-            .unwrap()
-            .text(),
+            server
+                .expect_response(invoke_api(
+                    &mut p,
+                    &plan,
+                    16,
+                    &fresh,
+                    &mut HttpTransport::new(),
+                    &Cancellation::new()
+                ))
+                .text(),
             "synthetic-ok"
         );
         let seen = server.seen.lock().unwrap();
@@ -1127,17 +1250,17 @@ mod tests {
         assert_eq!(untrusted.count(), 1);
         let valid = Server::spawn(vec![(Duration::ZERO, ok_response())], Some(conf));
         assert_eq!(
-            invoke_with(
-                &valid.endpoint("https"),
-                128,
-                3,
-                &mut HttpTransport {
-                    test_root: Some(root)
-                },
-                &Cancellation::new()
-            )
-            .unwrap()
-            .text(),
+            valid
+                .expect_response(invoke_with(
+                    &valid.endpoint("https"),
+                    128,
+                    3,
+                    &mut HttpTransport {
+                        test_root: Some(root)
+                    },
+                    &Cancellation::new()
+                ))
+                .text(),
             "synthetic-ok"
         );
         valid.assert_single_secret_delivery();
