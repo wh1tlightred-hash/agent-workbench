@@ -46,3 +46,21 @@ JSON is not exposed by the general text accessor. No arbitrary task strings,
 paths, tools, arguments, account data or real agents are part of these fixed
 graph routes. Extra synthetic fault scenarios are restricted to connector QA,
 not the host graph's task menu.
+
+The separately versioned v2 graph descriptors use the same deterministic
+fixture and typed result contracts, not the v1 fixed job IDs. A v2 worker has
+a positive graph-assigned Work job and no dependencies or input material;
+a v2 reviewer has a distinct Review job, exactly one Public worker result
+whose producer job equals the sole dependency, and a distinct member.
+The graph/catalog/ledger independently seal and enforce the exact node,
+edge, route, grant and terminal producer identity. An identical artifact
+hash on another worker never authorizes cross-branch review. Fanout shares
+immutable bytes only with explicitly approved eligible reader(s); no
+filesystem paths, arbitrary instructions, external model or tools.
+
+Each v2 synthetic worker now requires exact matching authenticated graph digest
+in its one-shot envelope and persisted ledger token, and exact matching
+fixture bytes pinned by that plan before spawning the trusted executable.
+Neither a raw decoded envelope nor a different graph with the same node or
+edge authorizes dispatch. These checks complement the host install/marker
+checks; they do not provide an OS sandbox or validate arbitrary binaries.

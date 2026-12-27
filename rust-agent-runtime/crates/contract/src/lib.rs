@@ -5,9 +5,14 @@
 //! The catalog tracks in-memory grants and immutable text/artifact records.
 #![forbid(unsafe_code)]
 mod artifacts;
+mod fanout;
 mod graph;
 mod wire;
 use artifacts::artifact_lineage;
+pub use fanout::{
+    FanoutGraphDraft, FanoutReviewGraph, MAX_FANOUT_REVIEWERS, MAX_FANOUT_WORKERS, ReviewPlan,
+    ReviewerNode, TeamMember, TeamRole, WorkerNode,
+};
 pub use graph::{FixedReviewGraph, REVIEWER_JOB, WORKER_JOB};
 use ring::digest::{Context, SHA256};
 use std::{
@@ -64,6 +69,12 @@ impl LaunchSpec {
     pub fn envelope(&self) -> &WireEnvelope {
         &self.envelope
     }
+    /// Catalog-issued whole graph digest, immutably sealed in this launch.
+    /// A coordinator must compare it against its own exact admitted plan
+    /// before reservation; no public setter or wire-to-permit constructor.
+    pub fn graph_sha256(&self) -> Option<&str> {
+        self.envelope.graph_sha256.as_deref()
+    }
 }
 struct SourceEntry {
     selection: SelectedSource,
@@ -84,6 +95,7 @@ pub struct ReviewCatalog {
     project_id: String,
     goal_id: String,
     revision: u64,
+    fanout_graph: Option<FanoutReviewGraph>,
     sources: BTreeMap<SourceKey, SourceEntry>,
     artifacts: BTreeMap<ArtifactKey, ArtifactEntry>,
     connectors: BTreeMap<ConnectorKey, ConnectorDescriptor>,
@@ -104,6 +116,7 @@ impl ReviewCatalog {
             project_id: project_id.into(),
             goal_id: goal_id.into(),
             revision: 0,
+            fanout_graph: None,
             sources: BTreeMap::new(),
             artifacts: BTreeMap::new(),
             connectors: BTreeMap::new(),
@@ -126,8 +139,47 @@ impl ReviewCatalog {
         self.revision = self.revision.checked_add(1).ok_or(Error::Limit)?;
         Ok(())
     }
+    /// Trust-boundary setup for a fresh same-session fanout catalog. Must
+    /// occur before consuming any attempts; no post-hoc graph reinterpretation
+    /// or reader grant reconstruction from persisted plan data.
+    pub fn register_fanout_graph(&mut self, graph: &FanoutReviewGraph) -> Result<()> {
+        graph.validate()?;
+        if graph.workspace_epoch() != self.workspace_epoch
+            || graph.project_id() != self.project_id
+            || graph.goal_id() != self.goal_id
+        {
+            return Err(Error::Scope);
+        }
+        if self.fanout_graph.is_some()
+            || !self.sources.is_empty()
+            || !self.artifacts.is_empty()
+            || !self.dispatches.is_empty()
+            || !self.attempt_watermarks.is_empty()
+        {
+            return Err(Error::Transition);
+        }
+        if self.connectors.len() != 2
+            || [graph.worker_descriptor(), graph.reviewer_descriptor()]
+                .iter()
+                .any(|d| {
+                    self.connectors
+                        .get(&(d.id.clone(), d.version.clone(), d.profile.clone()))
+                        != Some(*d)
+                })
+        {
+            return Err(Error::Connector);
+        }
+        self.bump()?; // invalidate any unconsumed previews from before pinning
+        self.fanout_graph = Some(graph.clone());
+        Ok(())
+    }
     pub fn register_connector(&mut self, d: ConnectorDescriptor) -> Result<()> {
         d.validate()?;
+        if let Some(graph) = &self.fanout_graph {
+            if &d != graph.worker_descriptor() && &d != graph.reviewer_descriptor() {
+                return Err(Error::Connector);
+            }
+        }
         let key = (d.id.clone(), d.version.clone(), d.profile.clone());
         if self.connectors.contains_key(&key) {
             return Err(Error::Duplicate);
@@ -154,6 +206,9 @@ impl ReviewCatalog {
         sensitivity: Sensitivity,
         readers: BTreeSet<String>,
     ) -> Result<SourceRef> {
+        if self.fanout_graph.is_some() {
+            return Err(Error::Denied);
+        }
         if !key.valid()
             || !wire::text(&text, MAX_TEXT, false)
             || !readers_ok(&readers)
@@ -279,6 +334,9 @@ impl ReviewCatalog {
             handoffs,
         };
         wire.validate()?;
+        if let Some(graph) = &self.fanout_graph {
+            graph.validate_order(&wire)?;
+        }
         self.check_review_independence(&wire)?;
         // Bound transitive manifest expansion before any launch.
         if artifact_lineage(&wire).len() > MAX_REFS {
@@ -314,6 +372,14 @@ impl ReviewCatalog {
             .get(&(route.0.into(), route.1.into(), route.2.into()))
             .ok_or(Error::Connector)?
             .clone();
+        if connector.requires_fanout_graph() && self.fanout_graph.is_none() {
+            return Err(Error::Denied);
+        }
+        let graph_sha256 = self
+            .fanout_graph
+            .as_ref()
+            .map(FanoutReviewGraph::digest)
+            .transpose()?;
         let key = (expected.run_id.clone(), expected.job_id);
         self.check_fresh_attempt(expected)?;
         if self.dispatches.contains(dispatch_id) {
@@ -323,13 +389,14 @@ impl ReviewCatalog {
             return Err(Error::Limit);
         }
         let identity = DispatchIdentity::new(expected, dispatch_id, &order.sha256)?;
-        let launch_sha256 = wire::json_hash(&(&identity, &connector, &order.wire))?;
-        let envelope = WireEnvelope {
+        let mut envelope = WireEnvelope {
             identity,
             connector,
             work: order.wire,
-            launch_sha256,
+            launch_sha256: String::new(),
+            graph_sha256,
         };
+        envelope.launch_sha256 = envelope.computed_launch_sha256()?;
         self.check_live(&envelope)?;
         self.attempt_watermarks.insert(key, expected.attempt);
         self.dispatches.insert(dispatch_id.into());
@@ -342,6 +409,17 @@ impl ReviewCatalog {
     fn check_live(&self, e: &WireEnvelope) -> Result<()> {
         e.validate()?;
         self.check_scope(&e.work.scope)?;
+        let graph_sha256 = self
+            .fanout_graph
+            .as_ref()
+            .map(FanoutReviewGraph::digest)
+            .transpose()?;
+        if e.graph_sha256 != graph_sha256 {
+            return Err(Error::StaleReview);
+        }
+        if let Some(graph) = &self.fanout_graph {
+            graph.validate_envelope(e)?;
+        }
         let c = &e.connector;
         if self
             .connectors
@@ -394,7 +472,10 @@ impl ReviewCatalog {
         if !Arc::ptr_eq(&self.identity, &gate.catalog) || gate.revision != self.revision {
             return Err(Error::StaleReview);
         }
-        if gate.identity != envelope.identity || gate.launch_sha256 != envelope.launch_sha256 {
+        if gate.identity != envelope.identity
+            || gate.launch_sha256 != envelope.launch_sha256
+            || gate.graph_sha256 != envelope.graph_sha256
+        {
             return Err(Error::Body);
         }
         if gate.started || gate.poisoned || gate.next_seq != 1 || gate.final_outcome.is_some() {
@@ -427,6 +508,7 @@ pub struct CompletionReceipt {
     revision: u64,
     identity: DispatchIdentity,
     launch_sha256: String,
+    graph_sha256: Option<String>,
     event_sha256: String,
     artifacts: BTreeMap<String, Declaration>,
     inherited_sources: Vec<SourceRef>,
@@ -439,6 +521,9 @@ impl CompletionReceipt {
     }
     pub fn launch_sha256(&self) -> &str {
         &self.launch_sha256
+    }
+    pub fn graph_sha256(&self) -> Option<&str> {
+        self.graph_sha256.as_deref()
     }
     pub fn event_sha256(&self) -> &str {
         &self.event_sha256
@@ -467,6 +552,7 @@ impl RunReport {
 pub struct EventGate {
     identity: DispatchIdentity,
     launch_sha256: String,
+    graph_sha256: Option<String>,
     event_hash: Context,
     catalog: Arc<()>,
     revision: u64,
@@ -500,6 +586,7 @@ impl EventGate {
         Self {
             identity: e.identity.clone(),
             launch_sha256: e.launch_sha256.clone(),
+            graph_sha256: e.graph_sha256.clone(),
             event_hash: Context::new(&SHA256),
             catalog,
             revision,
@@ -516,6 +603,9 @@ impl EventGate {
             upstream_artifacts: artifact_lineage(&e.work).into_iter().collect(),
             sensitivity,
         }
+    }
+    pub fn graph_sha256(&self) -> Option<&str> {
+        self.graph_sha256.as_deref()
     }
     pub fn push_line(&mut self, line: &[u8]) -> Result<()> {
         let r = self.admit(line);
@@ -624,6 +714,7 @@ impl EventGate {
                 revision: self.revision,
                 identity: self.identity,
                 launch_sha256: self.launch_sha256,
+                graph_sha256: self.graph_sha256,
                 event_sha256: wire::digest_hex(self.event_hash.finish().as_ref()),
                 artifacts: self.artifacts,
                 inherited_sources: self.inherited_sources,

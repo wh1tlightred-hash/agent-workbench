@@ -1359,3 +1359,1013 @@ fn handoff_checks_exact_private_artifact_before_approval_review_and_execute() {
     assert_eq!(f.artifacts().len(), 2);
     exit_session(&mut s);
 }
+
+fn fanout_graph_input() -> Value {
+    serde_json::json!({"workers":[{"job_id":42,"member_id":"worker-b"},{"job_id":17,"member_id":"worker-a"}],
+        "reviewers":[{"job_id":201,"member_id":"reviewer-c","worker_job_id":42},
+                     {"job_id":102,"member_id":"reviewer-b","worker_job_id":17},
+                     {"job_id":101,"member_id":"reviewer-a","worker_job_id":17}]})
+}
+fn fanout_binaries(sb: &Sandbox) -> PathBuf {
+    let bin = sb.root.join("bin");
+    fs::create_dir(&bin).expect("private test bin");
+    let host = bin.join("awb-agent-runtime");
+    let fake = bin.join("awb-mock-agent");
+    fs::copy(env!("CARGO_BIN_EXE_awb-agent-runtime"), &host).expect("compiled host");
+    fs::copy(env!("CARGO_BIN_EXE_awb-mock-agent"), &fake).expect("compiled fixed fake");
+    host.canonicalize().unwrap()
+}
+fn init_fanout(host: &Path, root: &Path, graph: &Value) -> (Value, bool) {
+    let mut init = Session::spawn(host, &["init-synthetic-fanout", root.to_str().unwrap()]);
+    let input = init.input.as_mut().unwrap();
+    serde_json::to_writer(&mut *input, graph).unwrap();
+    input.flush().unwrap();
+    init.input.take(); // The init protocol requires EOF, not an arbitrary path.
+    let response = init.receive();
+    let success = init.finish();
+    (response, success)
+}
+fn fanout_fixture() -> Fixture {
+    let sb = Sandbox::new();
+    let host = fanout_binaries(&sb);
+    let root = sb.data_dir();
+    let (response, success) = init_fanout(&host, &root, &fanout_graph_input());
+    event(&response, "initialized");
+    assert!(success);
+    let marker = response["marker"].clone();
+    assert_eq!(marker["format"], "awb-synthetic-fanout-v1");
+    hex(text_field(&marker, "graph_sha256"), 64);
+    assert_eq!(
+        marker["fixture_sha256"],
+        awb_agent_contract::sha256(
+            &fs::read(host.parent().unwrap().join("awb-mock-agent")).unwrap()
+        )
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(root.join("workspace.json")).unwrap()).unwrap(),
+        marker
+    );
+    assert!(
+        fs::read_dir(root.join("artifacts"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    Fixture {
+        _sandbox: sb,
+        host,
+        root,
+        marker,
+    }
+}
+fn fanout_status(s: &mut Session, f: &Fixture) -> Value {
+    let response = s.request(&serde_json::json!({"op":"status"}));
+    event(&response, "status");
+    assert_eq!(response["graph_sha256"], f.marker["graph_sha256"]);
+    assert_eq!(response["view"]["plan_sha256"], f.marker["graph_sha256"]);
+    assert_eq!(response["nodes"].as_array().unwrap().len(), 5);
+    response
+}
+fn node(v: &Value, job: u32) -> &Value {
+    v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["job_id"] == job)
+        .expect("exact fanout node")
+}
+fn ready(
+    v: &Value,
+    job: u32,
+    member: &str,
+    role: &str,
+    pred: Option<u32>,
+    state: &str,
+    approved: bool,
+) {
+    let n = node(v, job);
+    assert_eq!(n["member_id"], member);
+    assert_eq!(n["role"], role);
+    assert_eq!(n["predecessor_job_id"], serde_json::json!(pred));
+    assert_eq!(n["readiness"], state, "node {job}: {n}");
+    assert_eq!(n["handoff_approval_in_session"], approved);
+}
+fn offer_for(v: &Value, job: u32) -> &Value {
+    v["handoff_offers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["reviewer_job_id"] == job)
+        .expect("exact reader-specific offer")
+}
+fn initially_ready(v: &Value) {
+    assert_eq!(v["view"]["dispatch_commits"], 0);
+    assert_eq!(v["view"]["active_slots"], 0);
+    assert!(v["handoff_offers"].as_array().unwrap().is_empty());
+    ready(v, 17, "worker-a", "worker", None, "ready_for_review", false);
+    ready(v, 42, "worker-b", "worker", None, "ready_for_review", false);
+    ready(
+        v,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        v,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        v,
+        201,
+        "reviewer-c",
+        "reviewer",
+        Some(42),
+        "blocked_predecessor",
+        false,
+    );
+}
+fn fanout_worker(
+    f: &Fixture,
+    s: &mut Session,
+    job: u32,
+    attempt: u32,
+    scenario: &str,
+    seq: u64,
+) -> (Value, Value) {
+    let r = fresh(s, job, attempt, scenario);
+    assert_eq!(r["role"], "worker");
+    assert_eq!(
+        r["member_id"],
+        if job == 17 { "worker-a" } else { "worker-b" }
+    );
+    assert_eq!(r["depends"], serde_json::json!([]));
+    assert!(r["handoff"].is_null());
+    assert_eq!(r["graph_sha256"], f.marker["graph_sha256"]);
+    let cmd = execute(&r, CLIENT, seq);
+    let executed = s.request(&cmd);
+    event(&executed, "executed");
+    assert_eq!(executed["process_spawned"], true);
+    assert_eq!(executed["root_exit_observed"], true);
+    let status = fanout_status(s, f);
+    let expected = if scenario == "review_fail" {
+        "WORKBENCH_SYNTHETIC_NEEDS_REVIEW"
+    } else {
+        "WORKBENCH_SYNTHETIC_OK"
+    };
+    let (record, _) = file_record(f, &executed, &r, &status["view"], expected);
+    let producer = run_for_job(&status["view"], job, attempt);
+    assert_eq!(
+        producer["artifact_declaration"],
+        serde_json::json!({"name":"result.txt","bytes":expected.len(),"sha256":awb_agent_contract::sha256(expected.as_bytes())})
+    );
+    assert_eq!(
+        executed["handoff_offers"].as_array().unwrap().len(),
+        if job == 17 { 2 } else { 1 }
+    );
+    assert!(
+        executed["handoff_offer"].is_null(),
+        "fanout must not expose ambiguous single offer"
+    );
+    for offer in executed["handoff_offers"].as_array().unwrap() {
+        assert_eq!(offer["producer"], record["identity"]);
+        assert_eq!(
+            offer["producer_launch_sha256"],
+            producer["binding"]["launch_sha256"]
+        );
+        assert_eq!(offer["producer_event_sha256"], producer["event_sha256"]);
+        assert_eq!(offer["artifact"], executed["artifact"]);
+        assert_eq!(offer["preview_text"], expected);
+        assert_eq!(offer["content_sha256"], record["content_sha256"]);
+        assert_eq!(offer["content_bytes"], expected.len());
+        assert_eq!(offer["approved_in_session"], false);
+        assert_eq!(offer["session_only"], true);
+        assert_eq!(offer["name"], "result.txt");
+        hex(text_field(offer, "approval_sha256"), 64);
+    }
+    let replay = s.request(&cmd);
+    event(&replay, "replayed");
+    assert_eq!(replay["process_spawned"], false);
+    assert_eq!(replay["dispatch_id"], r["dispatch_id"]);
+    assert_eq!(fanout_status(s, f), status);
+    (r, executed)
+}
+fn approve_reader(s: &mut Session, offer: &Value, job: u32, reader: &str) -> Value {
+    assert_eq!(offer["reader"], reader);
+    assert_eq!(offer["reviewer_job_id"], job);
+    let req =
+        serde_json::json!({"op":"approve_handoff","approval_sha256":offer["approval_sha256"]});
+    let response = s.request(&req);
+    event(&response, "handoff_approved");
+    assert_eq!(response["session_only"], true);
+    assert_eq!(response["reviewer_job_id"], job);
+    assert_eq!(response["reader"], reader);
+    assert_eq!(response["replayed"], false);
+    assert_eq!(response["process_spawned"], false);
+    let reference = response["reference"].clone();
+    assert_eq!(
+        reference["producer_dispatch_id"],
+        offer["producer"]["dispatch_id"]
+    );
+    assert_eq!(
+        reference["producer_work_sha256"],
+        offer["producer"]["work_sha256"]
+    );
+    assert_eq!(
+        reference["producer_launch_sha256"],
+        offer["producer_launch_sha256"]
+    );
+    assert_eq!(
+        reference["producer_event_sha256"],
+        offer["producer_event_sha256"]
+    );
+    assert_eq!(reference["sha256"], offer["content_sha256"]);
+    assert_eq!(reference["key"]["job_id"], offer["producer"]["job_id"]);
+    assert_eq!(reference["key"]["attempt"], offer["producer"]["attempt"]);
+    assert_eq!(reference["key"]["name"], "result.txt");
+    let duplicate = s.request(&req);
+    event(&duplicate, "handoff_approved");
+    assert_eq!(duplicate["replayed"], true);
+    assert_eq!(duplicate["reviewer_job_id"], job);
+    assert_eq!(duplicate["process_spawned"], false);
+    assert_eq!(duplicate["reference"], reference);
+    reference
+}
+fn fanout_reviewer(
+    f: &Fixture,
+    s: &mut Session,
+    job: u32,
+    member: &str,
+    offer: &Value,
+    reference: &Value,
+    seq: u64,
+) -> Value {
+    let reviewed = fresh(s, job, 1, "success");
+    assert_eq!(reviewed["role"], "reviewer");
+    assert_eq!(reviewed["member_id"], member);
+    assert_eq!(
+        reviewed["depends"],
+        serde_json::json!([offer["producer"]["job_id"]])
+    );
+    assert_eq!(reviewed["handoff"], *reference);
+    assert_eq!(reviewed["graph_sha256"], f.marker["graph_sha256"]);
+    let req = execute(&reviewed, CLIENT, seq);
+    let result = s.request(&req);
+    event(&result, "executed");
+    assert_eq!(result["process_spawned"], true);
+    let post = fanout_status(s, f);
+    let v = &result["review_verdict"];
+    assert_eq!(v["reviewed_artifact"], reference["key"]);
+    assert_eq!(v["producer"], offer["producer"]);
+    assert_eq!(v["producer_launch_sha256"], offer["producer_launch_sha256"]);
+    assert_eq!(v["producer_event_sha256"], offer["producer_event_sha256"]);
+    assert_eq!(v["reviewed_sha256"], offer["content_sha256"]);
+    let pass = offer["preview_text"] == "WORKBENCH_SYNTHETIC_OK";
+    assert_eq!(v["verdict"], if pass { "pass" } else { "fail" });
+    assert_eq!(
+        v["reason"],
+        if pass {
+            "expected_marker"
+        } else {
+            "marker_mismatch"
+        }
+    );
+    let record = run_for_job(&post["view"], job, 1);
+    assert_eq!(record["binding"]["identity"]["member_id"], member);
+    assert_eq!(record["binding"]["graph"]["predecessor"], *reference);
+    assert!(record["artifact_declaration"].is_null());
+    assert!(result["handoff_offer"].is_null());
+    assert_eq!(result["handoff_offers"], serde_json::json!([]));
+    let path = f
+        .root
+        .join("artifacts")
+        .join(format!("{}.json", text_field(&reviewed, "dispatch_id")));
+    let data = fs::read(&path).unwrap();
+    let wrapper: Value = serde_json::from_slice(&data).unwrap();
+    let body = text_field(&wrapper, "text");
+    assert_eq!(serde_json::from_str::<Value>(body).unwrap(), *v);
+    let (_, raw) = file_record(f, &result, &reviewed, &post["view"], body);
+    assert_eq!(raw, data);
+    let replay = s.request(&req);
+    event(&replay, "replayed");
+    assert_eq!(replay["process_spawned"], false);
+    assert_eq!(fanout_status(s, f), post);
+    assert_eq!(fs::read(path).unwrap(), data);
+    result
+}
+
+#[test]
+fn bounded_fanout_requires_explicit_each_edge_with_equal_bodies_distinct_provenance() {
+    let f = fanout_fixture();
+    let (mut s, _) = f.start();
+    let initial = fanout_status(&mut s, &f);
+    initially_ready(&initial);
+    for job in [101, 102, 201] {
+        refused(
+            &s.request(&dag_review_request(job, 1, "success")),
+            "handoff_unavailable",
+        );
+    }
+    // Simulate loss of the producer's execute reply: the first handoff
+    // approval below uses only an exact offer recovered from status.
+    let _ = fanout_worker(&f, &mut s, 17, 1, "success", 1);
+    let after_first = fanout_status(&mut s, &f);
+    ready(
+        &after_first,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "needs_handoff_approval",
+        false,
+    );
+    ready(
+        &after_first,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "needs_handoff_approval",
+        false,
+    );
+    ready(
+        &after_first,
+        201,
+        "reviewer-c",
+        "reviewer",
+        Some(42),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        &after_first,
+        42,
+        "worker-b",
+        "worker",
+        None,
+        "ready_for_review",
+        false,
+    );
+    let a = offer_for(&after_first, 101);
+    let b = offer_for(&after_first, 102);
+    assert_ne!(
+        a["approval_sha256"], b["approval_sha256"],
+        "one token per distinct edge"
+    );
+    assert_eq!(a["producer"], b["producer"]);
+    assert_eq!(a["artifact"], b["artifact"]);
+    let ref_a = approve_reader(&mut s, a, 101, "reviewer-a");
+    let approved = fanout_status(&mut s, &f);
+    ready(
+        &approved,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "ready_for_review",
+        true,
+    );
+    ready(
+        &approved,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "needs_handoff_approval",
+        false,
+    );
+    assert_eq!(offer_for(&approved, 101)["approved_in_session"], true);
+    assert_eq!(offer_for(&approved, 102)["approved_in_session"], false);
+    refused(
+        &s.request(&dag_review_request(102, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(201, 1, "success")),
+        "handoff_unavailable",
+    );
+    let (_, w2) = fanout_worker(&f, &mut s, 42, 1, "success", 3);
+    let c = offer_for(&w2, 201);
+    assert_eq!(
+        a["content_sha256"], c["content_sha256"],
+        "equal fixture text across different producers"
+    );
+    assert_ne!(
+        a["producer"], c["producer"],
+        "equal bytes do not collapse producer identity"
+    );
+    assert_ne!(a["producer_launch_sha256"], c["producer_launch_sha256"]);
+    assert_ne!(a["producer_event_sha256"], c["producer_event_sha256"]);
+    assert_ne!(
+        a["artifact"]["relative_path"],
+        c["artifact"]["relative_path"]
+    );
+    assert_ne!(a["approval_sha256"], c["approval_sha256"]);
+    let ref_c = approve_reader(&mut s, c, 201, "reviewer-c");
+    refused(
+        &s.request(&dag_review_request(102, 1, "success")),
+        "handoff_unavailable",
+    );
+    let ref_b = approve_reader(&mut s, b, 102, "reviewer-b");
+    assert_eq!(
+        ref_a, ref_b,
+        "equal exact predecessor reference is distinct from reader grant"
+    );
+    assert_ne!(ref_a, ref_c);
+    fanout_reviewer(&f, &mut s, 101, "reviewer-a", a, &ref_a, 5);
+    fanout_reviewer(&f, &mut s, 102, "reviewer-b", b, &ref_b, 7);
+    fanout_reviewer(&f, &mut s, 201, "reviewer-c", c, &ref_c, 9);
+    let end = fanout_status(&mut s, &f);
+    assert_eq!(end["view"]["dispatch_commits"], 5);
+    assert_eq!(end["view"]["active_slots"], 0);
+    assert_eq!(f.artifacts().len(), 5);
+    for (job, member, pred) in [
+        (101, "reviewer-a", 17),
+        (102, "reviewer-b", 17),
+        (201, "reviewer-c", 42),
+    ] {
+        ready(&end, job, member, "reviewer", Some(pred), "completed", true);
+        refused(
+            &s.request(&dag_review_request(job, 2, "success")),
+            "attempt_not_available",
+        );
+    }
+    exit_session(&mut s);
+    let (mut s, reopened) = f.start();
+    assert_eq!(reopened["runs"], end["view"]["runs"]);
+    assert_eq!(reopened["dispatch_commits"], 5);
+    let after = fanout_status(&mut s, &f);
+    assert_eq!(after["handoff_approval_in_session"], false);
+    assert!(after["handoff_offers"].as_array().unwrap().is_empty());
+    for seq in 1..=10 {
+        assert_eq!(receipt(&mut s, seq)["status"], "applied");
+    }
+    assert_eq!(f.artifacts().len(), 5);
+    exit_session(&mut s);
+}
+
+#[test]
+fn blocked_unknown_branch_does_not_prevent_independent_fanout_branch() {
+    let f = fanout_fixture();
+    let (mut s, _) = f.start();
+    initially_ready(&fanout_status(&mut s, &f));
+    let w = fresh(&mut s, 17, 1, "malformed");
+    let result = s.request(&execute(&w, CLIENT, 1));
+    event(&result, "executed");
+    assert_eq!(result["process_spawned"], true);
+    assert_eq!(
+        result["phase"],
+        serde_json::json!({"phase":"unknown","reason":"protocol_violation"})
+    );
+    assert!(result["artifact"].is_null());
+    let blocked = fanout_status(&mut s, &f);
+    assert_eq!(blocked["view"]["active_slots"], 1);
+    ready(
+        &blocked,
+        17,
+        "worker-a",
+        "worker",
+        None,
+        "unknown_holds_slot",
+        false,
+    );
+    ready(
+        &blocked,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        &blocked,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        &blocked,
+        42,
+        "worker-b",
+        "worker",
+        None,
+        "ready_for_review",
+        false,
+    );
+    refused(
+        &s.request(&dag_review_request(17, 2, "success")),
+        "attempt_not_available",
+    );
+    let (_, completed) = fanout_worker(&f, &mut s, 42, 1, "review_fail", 3);
+    let offer = offer_for(&completed, 201);
+    let reference = approve_reader(&mut s, offer, 201, "reviewer-c");
+    let reviewed = fanout_reviewer(&f, &mut s, 201, "reviewer-c", offer, &reference, 5);
+    assert_eq!(reviewed["review_verdict"]["verdict"], "fail");
+    let post = fanout_status(&mut s, &f);
+    assert_eq!(post["view"]["dispatch_commits"], 3);
+    assert_eq!(post["view"]["active_slots"], 1);
+    assert_eq!(f.artifacts().len(), 2);
+    refused(
+        &s.request(&dag_review_request(101, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(102, 1, "success")),
+        "handoff_unavailable",
+    );
+    exit_session(&mut s);
+    let (mut s, reopened) = f.start();
+    assert_eq!(reopened["runs"], post["view"]["runs"]);
+    assert_eq!(reopened["dispatch_commits"], 3);
+    let after = fanout_status(&mut s, &f);
+    ready(
+        &after,
+        17,
+        "worker-a",
+        "worker",
+        None,
+        "unknown_holds_slot",
+        false,
+    );
+    ready(
+        &after,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        &after,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "blocked_predecessor",
+        false,
+    );
+    ready(
+        &after,
+        201,
+        "reviewer-c",
+        "reviewer",
+        Some(42),
+        "completed",
+        false,
+    );
+    assert!(after["handoff_offers"].as_array().unwrap().is_empty());
+    exit_session(&mut s);
+}
+
+#[test]
+fn fanout_restart_discards_each_unconsumed_edge_and_task_approval() {
+    let f = fanout_fixture();
+    let (mut s, _) = f.start();
+    let (_, w) = fanout_worker(&f, &mut s, 17, 1, "success", 1);
+    let a = offer_for(&w, 101);
+    let b = offer_for(&w, 102);
+    let reference = approve_reader(&mut s, a, 101, "reviewer-a");
+    let pending = fresh(&mut s, 101, 1, "success");
+    assert_eq!(pending["handoff"], reference);
+    let before = fanout_status(&mut s, &f);
+    assert_eq!(before["view"]["dispatch_commits"], 1);
+    exit_session(&mut s);
+    let (mut s, reopened) = f.start();
+    assert_eq!(reopened["runs"], before["view"]["runs"]);
+    let after = fanout_status(&mut s, &f);
+    ready(
+        &after,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "blocked_session_authority",
+        false,
+    );
+    ready(
+        &after,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "blocked_session_authority",
+        false,
+    );
+    ready(
+        &after,
+        42,
+        "worker-b",
+        "worker",
+        None,
+        "ready_for_review",
+        false,
+    );
+    assert!(after["handoff_offers"].as_array().unwrap().is_empty());
+    assert_eq!(after["handoff_approval_in_session"], false);
+    for offer in [a, b] {
+        let deny = s.request(
+            &serde_json::json!({"op":"approve_handoff","approval_sha256":offer["approval_sha256"]}),
+        );
+        assert_eq!(
+            deny["ok"], false,
+            "historical handoff token must not be usable: {deny}"
+        );
+    }
+    refused(
+        &s.request(&execute(&pending, CLIENT, 3)),
+        "fresh_review_required",
+    );
+    refused(
+        &s.request(&dag_review_request(101, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(102, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &s.request(&dag_review_request(17, 2, "success")),
+        "attempt_not_available",
+    );
+    let (_, w2) = fanout_worker(&f, &mut s, 42, 1, "success", 3);
+    let offer = offer_for(&w2, 201);
+    let r = approve_reader(&mut s, offer, 201, "reviewer-c");
+    fanout_reviewer(&f, &mut s, 201, "reviewer-c", offer, &r, 5);
+    let end = fanout_status(&mut s, &f);
+    ready(
+        &end,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "blocked_session_authority",
+        false,
+    );
+    ready(
+        &end,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "blocked_session_authority",
+        false,
+    );
+    assert_eq!(end["view"]["dispatch_commits"], 3);
+    assert_eq!(f.artifacts().len(), 3);
+    exit_session(&mut s);
+}
+
+#[test]
+fn invalid_fanout_topology_fails_before_any_workspace_creation() {
+    let sb = Sandbox::new();
+    let host = fanout_binaries(&sb);
+    let mut bad = Vec::new();
+    let valid = fanout_graph_input();
+    let mut empty = valid.clone();
+    empty["workers"] = serde_json::json!([]);
+    bad.push(empty);
+    let mut zero = valid.clone();
+    zero["workers"][0]["job_id"] = serde_json::json!(0);
+    bad.push(zero);
+    let mut too_many = valid.clone();
+    too_many["workers"] = Value::Array(
+        (1..=5)
+            .map(|id| serde_json::json!({"job_id":id,"member_id":format!("test-worker-{id}")}))
+            .collect(),
+    );
+    bad.push(too_many);
+    let mut too_many_reviewers = valid.clone();
+    too_many_reviewers["reviewers"]=Value::Array((101..=109).map(|id|serde_json::json!({"job_id":id,"member_id":format!("test-reviewer-{id}"),"worker_job_id":17})).collect());
+    bad.push(too_many_reviewers);
+    let mut duplicate = valid.clone();
+    duplicate["reviewers"][0]["job_id"] = serde_json::json!(17);
+    bad.push(duplicate);
+    let mut duplicate_member = valid.clone();
+    duplicate_member["reviewers"][0]["member_id"] = serde_json::json!("WORKER-A");
+    bad.push(duplicate_member);
+    let mut dangling = valid.clone();
+    dangling["reviewers"][0]["worker_job_id"] = serde_json::json!(999);
+    bad.push(dangling);
+    let mut reviewer_parent = valid.clone();
+    reviewer_parent["reviewers"][0]["worker_job_id"] = serde_json::json!(101);
+    bad.push(reviewer_parent);
+    let mut self_parent = valid.clone();
+    self_parent["reviewers"][0]["worker_job_id"] = self_parent["reviewers"][0]["job_id"].clone();
+    bad.push(self_parent);
+    let mut fanin = valid.clone();
+    fanin["reviewers"][0]["worker_job_id"] = serde_json::json!([17, 42]);
+    bad.push(fanin);
+    let mut path = valid.clone();
+    path["workers"][0]["path"] = serde_json::json!("fixture-sibling");
+    bad.push(path);
+    // Struct decoding must not silently accept positional arrays at the
+    // top level or inside either node kind.
+    bad.push(serde_json::json!([
+        [[17, "worker-a"]],
+        [[101, "reviewer-a", 17]]
+    ]));
+    bad.push(serde_json::json!({"workers":[[17,"worker-a"]],
+        "reviewers":[{"job_id":101,"member_id":"reviewer-a","worker_job_id":17}]}));
+    bad.push(
+        serde_json::json!({"workers":[{"job_id":17,"member_id":"worker-a"}],
+        "reviewers":[[101,"reviewer-a",17]]}),
+    );
+    for (i, graph) in bad.iter().enumerate() {
+        let root = sb.root.join(format!("invalid-{i}"));
+        let (result, success) = init_fanout(&host, &root, graph);
+        assert_eq!(result["ok"], false, "bad topology accepted: {result}");
+        assert!(!success);
+        assert!(!root.exists(), "invalid graph must not create workspace");
+    }
+    let root = sb.root.join("good");
+    let (result, success) = init_fanout(&host, &root, &valid);
+    event(&result, "initialized");
+    assert!(success);
+    assert!(root.join("workspace.json").is_file());
+}
+
+#[test]
+fn changed_worker_artifact_blocks_only_its_own_fanout_edges() {
+    use std::os::unix::fs::symlink;
+    let f = fanout_fixture();
+    let (mut s, _) = f.start();
+    let (w1, result1) = fanout_worker(&f, &mut s, 17, 1, "success", 1);
+    let (_, result2) = fanout_worker(&f, &mut s, 42, 1, "success", 3);
+    let a = offer_for(&result1, 101);
+    let b = offer_for(&result1, 102);
+    let c = offer_for(&result2, 201);
+    let r_a = approve_reader(&mut s, a, 101, "reviewer-a");
+    let r_c = approve_reader(&mut s, c, 201, "reviewer-c");
+    let path = f
+        .root
+        .join("artifacts")
+        .join(format!("{}.json", text_field(&w1, "dispatch_id")));
+    let original = fs::read(&path).unwrap();
+    let retained = f._sandbox.root.join("fanout-retained");
+    let dummy = f._sandbox.root.join("fanout-unrelated-dummy");
+    fs::write(&dummy, b"FANOUT_UNRELATED_SENTINEL").unwrap();
+    fs::rename(&path, &retained).unwrap();
+    symlink(&dummy, &path).unwrap();
+    let bad = fanout_status(&mut s, &f);
+    ready(
+        &bad,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "blocked_artifact_invalid",
+        true,
+    );
+    ready(
+        &bad,
+        102,
+        "reviewer-b",
+        "reviewer",
+        Some(17),
+        "blocked_artifact_invalid",
+        false,
+    );
+    ready(
+        &bad,
+        201,
+        "reviewer-c",
+        "reviewer",
+        Some(42),
+        "ready_for_review",
+        true,
+    );
+    assert_eq!(bad["handoff_offers"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        offer_for(&bad, 201)["approval_sha256"],
+        c["approval_sha256"]
+    );
+    refused(
+        &s.request(&dag_review_request(101, 1, "success")),
+        "handoff_artifact_invalid",
+    );
+    refused(
+        &s.request(
+            &serde_json::json!({"op":"approve_handoff","approval_sha256":b["approval_sha256"]}),
+        ),
+        "handoff_artifact_invalid",
+    );
+    fanout_reviewer(&f, &mut s, 201, "reviewer-c", c, &r_c, 5);
+    assert_eq!(fs::read(&dummy).unwrap(), b"FANOUT_UNRELATED_SENTINEL");
+    fs::remove_file(&path).unwrap();
+    // With the actual artifact absent (not just a symlink), both the
+    // approval and review commands must fail without creating receipts.
+    let missing = fanout_status(&mut s, &f);
+    assert_eq!(node(&missing, 101)["readiness"], "blocked_artifact_invalid");
+    refused(
+        &s.request(&dag_review_request(101, 1, "success")),
+        "handoff_artifact_invalid",
+    );
+    refused(
+        &s.request(
+            &serde_json::json!({"op":"approve_handoff","approval_sha256":b["approval_sha256"]}),
+        ),
+        "handoff_artifact_invalid",
+    );
+    assert_eq!(fanout_status(&mut s, &f), missing);
+    fs::rename(&retained, &path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let restored = fanout_status(&mut s, &f);
+    ready(
+        &restored,
+        101,
+        "reviewer-a",
+        "reviewer",
+        Some(17),
+        "ready_for_review",
+        true,
+    );
+    let pending = fresh(&mut s, 101, 1, "success");
+    assert_eq!(pending["handoff"], r_a);
+    // Tamper with equal length (length checks alone are insufficient).
+    let mut altered = original.clone();
+    let pos = altered
+        .iter()
+        .position(|&x| x == b'W')
+        .expect("synthetic marker in artifact");
+    altered[pos] = b'X';
+    fs::write(&path, &altered).unwrap();
+    let rejected = s.request(&execute(&pending, CLIENT, 7));
+    refused(&rejected, "handoff_artifact_invalid");
+    let unchanged = fanout_status(&mut s, &f);
+    assert_eq!(unchanged["view"]["dispatch_commits"], 3);
+    assert_eq!(receipt(&mut s, 7), serde_json::json!({"status":"unknown"}));
+    assert_eq!(receipt(&mut s, 8), serde_json::json!({"status":"unknown"}));
+    fs::write(&path, &original).unwrap();
+    let result = s.request(&execute(&pending, CLIENT, 7));
+    event(&result, "executed");
+    assert_eq!(result["process_spawned"], true);
+    assert_eq!(result["review_verdict"]["producer"], a["producer"]);
+    assert_eq!(fanout_status(&mut s, &f)["view"]["dispatch_commits"], 4);
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(fs::read(dummy).unwrap(), b"FANOUT_UNRELATED_SENTINEL");
+    exit_session(&mut s);
+}
+
+#[test]
+fn revoked_route_after_reopen_is_blocked_before_consuming_approval() {
+    use awb_agent_contract::ReviewPlan;
+    use awb_durable_agent_ledger::{Ledger, RequestKey, RouteKey};
+    let f = fanout_fixture();
+    // Exact public Rust mutation on the test-owned, closed workspace,
+    // without fabricating or corrupting the SQLite state.
+    let graph =
+        ReviewPlan::Fanout(serde_json::from_value(f.marker["fanout_graph"].clone()).unwrap());
+    let desc = graph.worker_descriptor();
+    let mut ledger = Ledger::recover_with_review_plan(
+        &f.root.join("ledger.sqlite"),
+        text_field(&f.marker, "workspace_id"),
+        Some(&graph),
+    )
+    .unwrap();
+    let route = RouteKey {
+        connector_id: desc.id.clone(),
+        version: desc.version.clone(),
+        profile: desc.profile.clone(),
+    };
+    ledger
+        .revoke(RequestKey::new(OTHER_CLIENT, 1).unwrap(), &route, 1)
+        .unwrap();
+    drop(ledger);
+    let (mut session, _) = f.start();
+    let before = fanout_status(&mut session, &f);
+    for job in [17, 42] {
+        assert_eq!(node(&before, job)["readiness"], "blocked_authorization");
+        assert!(node(&before, job)["next_attempt"].is_null());
+    }
+    // Non-authorizing review preview may be issued; execute rejects BEFORE
+    // the catalog consumes the approval, request binding or attempt watermark.
+    let review = fresh(&mut session, 17, 1, "success");
+    let request = execute(&review, CLIENT, 1);
+    for _ in 0..2 {
+        refused(&session.request(&request), "authorization_unavailable");
+        assert_eq!(fanout_status(&mut session, &f), before);
+        assert_eq!(
+            receipt(&mut session, 1),
+            serde_json::json!({"status":"unknown"})
+        );
+        assert_eq!(
+            receipt(&mut session, 2),
+            serde_json::json!({"status":"unknown"})
+        );
+    }
+    let rereview = fresh(&mut session, 17, 1, "success");
+    refused(
+        &session.request(&execute(&rereview, CLIENT, 1)),
+        "authorization_unavailable",
+    );
+    assert_eq!(fanout_status(&mut session, &f), before);
+    assert!(f.artifacts().is_empty());
+    exit_session(&mut session);
+}
+
+#[test]
+fn fanout_retry_and_two_unknown_slots_preserve_real_readiness_and_attempts() {
+    let f = fanout_fixture();
+    let (mut session, _) = f.start();
+    let initial = fanout_status(&mut session, &f);
+    assert_eq!(node(&initial, 17)["next_attempt"], 1);
+    assert_eq!(node(&initial, 42)["next_attempt"], 1);
+    let review = fresh(&mut session, 17, 1, "failed");
+    let failed = session.request(&execute(&review, CLIENT, 1));
+    event(&failed, "executed");
+    assert_eq!(
+        failed["phase"],
+        serde_json::json!({"phase":"terminal","outcome":{"kind":"failed","reason":"agent_error"}})
+    );
+    let failed_status = fanout_status(&mut session, &f);
+    assert_eq!(
+        node(&failed_status, 17)["readiness"],
+        "ready_for_retry_review"
+    );
+    assert_eq!(node(&failed_status, 17)["next_attempt"], 2);
+    assert_eq!(
+        node(&failed_status, 101)["readiness"],
+        "blocked_predecessor"
+    );
+    assert!(node(&failed_status, 101)["next_attempt"].is_null());
+    let review = fresh(&mut session, 17, 2, "malformed");
+    event(&session.request(&execute(&review, CLIENT, 3)), "executed");
+    let review = fresh(&mut session, 42, 1, "malformed");
+    event(&session.request(&execute(&review, CLIENT, 5)), "executed");
+    let full = fanout_status(&mut session, &f);
+    assert_eq!(full["view"]["active_slots"], 2);
+    assert_eq!(full["view"]["dispatch_commits"], 3);
+    for job in [17, 42] {
+        assert_eq!(node(&full, job)["readiness"], "unknown_holds_slot");
+        assert!(node(&full, job)["next_attempt"].is_null());
+    }
+    for job in [101, 102, 201] {
+        assert_eq!(node(&full, job)["readiness"], "blocked_predecessor");
+        assert!(node(&full, job)["next_attempt"].is_null());
+        refused(
+            &session.request(&dag_review_request(job, 1, "success")),
+            "handoff_unavailable",
+        );
+    }
+    assert_eq!(full, fanout_status(&mut session, &f));
+    assert!(f.artifacts().is_empty());
+    exit_session(&mut session);
+    let (mut session, _) = f.start();
+    let reopened = fanout_status(&mut session, &f);
+    assert_eq!(reopened["view"]["runs"], full["view"]["runs"]);
+    assert_eq!(reopened["view"]["active_slots"], 2);
+    assert_eq!(reopened["nodes"], full["nodes"]);
+    exit_session(&mut session);
+}
+
+#[test]
+fn failed_fanout_worker_new_attempt_enables_only_exact_new_predecessor() {
+    let f = fanout_fixture();
+    let (mut session, _) = f.start();
+    let first = fresh(&mut session, 17, 1, "failed");
+    let result = session.request(&execute(&first, CLIENT, 1));
+    event(&result, "executed");
+    assert_eq!(
+        result["phase"],
+        serde_json::json!({"phase":"terminal","outcome":{"kind":"failed","reason":"agent_error"}})
+    );
+    assert!(result["handoff_offers"].as_array().unwrap().is_empty());
+    let failed = fanout_status(&mut session, &f);
+    assert_eq!(node(&failed, 17)["next_attempt"], 2);
+    assert_eq!(node(&failed, 101)["readiness"], "blocked_predecessor");
+    refused(
+        &session.request(&dag_review_request(101, 1, "success")),
+        "handoff_unavailable",
+    );
+    refused(
+        &session.request(&dag_review_request(17, 1, "success")),
+        "attempt_not_available",
+    );
+    let (second, success) = fanout_worker(&f, &mut session, 17, 2, "success", 3);
+    let offer = offer_for(&success, 101);
+    assert_eq!(offer["producer"]["attempt"], 2);
+    assert_eq!(offer["producer"]["dispatch_id"], second["dispatch_id"]);
+    assert_ne!(offer["producer"]["dispatch_id"], first["dispatch_id"]);
+    let reference = approve_reader(&mut session, offer, 101, "reviewer-a");
+    fanout_reviewer(&f, &mut session, 101, "reviewer-a", offer, &reference, 5);
+    let status = fanout_status(&mut session, &f);
+    assert_eq!(status["view"]["dispatch_commits"], 3);
+    assert_eq!(status["view"]["active_slots"], 0);
+    assert_eq!(node(&status, 17)["readiness"], "completed");
+    assert!(node(&status, 17)["next_attempt"].is_null());
+    assert_eq!(node(&status, 102)["readiness"], "needs_handoff_approval");
+    assert_eq!(f.artifacts().len(), 2);
+    exit_session(&mut session);
+}

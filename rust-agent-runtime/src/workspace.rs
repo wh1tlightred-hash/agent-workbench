@@ -1,8 +1,11 @@
 use agent_workbench::host_lock::HostOwnership;
-use awb_agent_contract::{FixedReviewGraph, sha256};
+use awb_agent_contract::{
+    FanoutGraphDraft, FanoutReviewGraph, FixedReviewGraph, ReviewPlan, sha256,
+};
 use awb_durable_agent_ledger::{Ledger, Limits, RouteGrant};
 use awb_synthetic_agent_cli::{
-    artifact_worker_descriptor, descriptor, fixture_digest, reviewer_descriptor,
+    artifact_worker_descriptor, descriptor, fixture_digest, multi_reviewer_descriptor,
+    multi_worker_descriptor, reviewer_descriptor,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,6 +16,8 @@ use std::{
 };
 pub(crate) const FORMAT: &str = "awb-synthetic-runtime-v1";
 const DAG_FORMAT: &str = "awb-synthetic-dag-v1";
+const FANOUT_FORMAT: &str = "awb-synthetic-fanout-v1";
+const MAX_MARKER_BYTES: usize = 32 * 1024;
 pub(crate) const PROJECT: &str = "synthetic-project";
 pub(crate) const GOAL: &str = "synthetic-goal";
 pub(crate) const RUN: &str = "synthetic-run";
@@ -49,6 +54,10 @@ pub struct Marker {
     pub connector_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub graph_sha256: Option<String>,
+    // Only opt-in fanout workspaces need the configured immutable graph body.
+    // Persisting it describes the selected topology, not authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fanout_graph: Option<FanoutReviewGraph>,
 }
 pub(crate) fn hex(bytes: &[u8]) -> String {
     use fmt::Write;
@@ -163,16 +172,16 @@ pub(crate) fn fixed_fixture() -> Result<(PathBuf, [u8; 32]), WorkspaceError> {
     let digest = fixture_digest(&fixture).map_err(|_| WorkspaceError::Fixture)?;
     Ok((fixture, digest))
 }
-fn connector_hash(dag: bool) -> Result<String, WorkspaceError> {
-    let bytes = if dag {
-        serde_json::to_vec(&(artifact_worker_descriptor(), reviewer_descriptor()))
+fn connector_hash(graph: Option<&ReviewPlan>) -> Result<String, WorkspaceError> {
+    let bytes = if let Some(plan) = graph {
+        serde_json::to_vec(&(plan.worker_descriptor(), plan.reviewer_descriptor()))
     } else {
         serde_json::to_vec(&descriptor())
     }
     .map_err(|_| WorkspaceError::Storage)?;
     Ok(sha256(&bytes))
 }
-fn graph_for(workspace_id: &str, fixture_sha256: &str) -> Result<FixedReviewGraph, WorkspaceError> {
+fn fixed_graph(workspace_id: &str, fixture_sha256: &str) -> Result<ReviewPlan, WorkspaceError> {
     FixedReviewGraph::new(
         workspace_id,
         PROJECT,
@@ -184,9 +193,28 @@ fn graph_for(workspace_id: &str, fixture_sha256: &str) -> Result<FixedReviewGrap
         reviewer_descriptor(),
         fixture_sha256,
     )
+    .map(ReviewPlan::Fixed)
     .map_err(|_| WorkspaceError::InvalidMarker)
 }
-fn graph_hash(graph: Option<&FixedReviewGraph>) -> Result<Option<String>, WorkspaceError> {
+fn fanout_graph(
+    workspace_id: &str,
+    fixture_sha256: &str,
+    draft: FanoutGraphDraft,
+) -> Result<ReviewPlan, WorkspaceError> {
+    FanoutReviewGraph::new(
+        workspace_id,
+        PROJECT,
+        GOAL,
+        RUN,
+        draft,
+        multi_worker_descriptor(),
+        multi_reviewer_descriptor(),
+        fixture_sha256,
+    )
+    .map(ReviewPlan::Fanout)
+    .map_err(|_| WorkspaceError::InvalidMarker)
+}
+fn graph_hash(graph: Option<&ReviewPlan>) -> Result<Option<String>, WorkspaceError> {
     graph
         .map(|g| g.digest().map_err(|_| WorkspaceError::InvalidMarker))
         .transpose()
@@ -203,6 +231,9 @@ fn write_marker(root: &Path, marker: &Marker) -> Result<(), WorkspaceError> {
         .open(root.join(MARKER))
         .map_err(|_| WorkspaceError::Storage)?;
     let bytes = serde_json::to_vec(marker).map_err(|_| WorkspaceError::Storage)?;
+    if bytes.len() > MAX_MARKER_BYTES {
+        return Err(WorkspaceError::InvalidMarker);
+    }
     f.write_all(&bytes)
         .and_then(|_| f.sync_all())
         .map_err(|_| WorkspaceError::Storage)
@@ -210,36 +241,62 @@ fn write_marker(root: &Path, marker: &Marker) -> Result<(), WorkspaceError> {
 /// Explicitly creates a NEW private synthetic workspace. A partial directory
 /// or existing file is never deleted/adopted: choose a fresh path on failure.
 pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
-    initialize_with_mode(root, false)
+    initialize_with_mode(root, InitMode::Single)
 }
-/// Create a separate workspace with the one fixed two-node collaboration graph.
-/// No task list, roles, executable, input path, or external connector may be supplied.
+/// Create a separate workspace with the fixed two-node collaboration graph.
 pub fn initialize_dag(root: &Path) -> Result<Marker, WorkspaceError> {
-    initialize_with_mode(root, true)
+    initialize_with_mode(root, InitMode::Fixed)
 }
-fn initialize_with_mode(root: &Path, dag: bool) -> Result<Marker, WorkspaceError> {
+/// Create a distinct bounded configurable fanout workspace. The caller
+/// supplies only typed node/member/worker dependency IDs, never paths,
+/// instruction strings, descriptors, arbitrary graph edges or executables.
+pub fn initialize_fanout(root: &Path, draft: FanoutGraphDraft) -> Result<Marker, WorkspaceError> {
+    initialize_with_mode(root, InitMode::Fanout(draft))
+}
+enum InitMode {
+    Single,
+    Fixed,
+    Fanout(FanoutGraphDraft),
+}
+fn initialize_with_mode(root: &Path, mode: InitMode) -> Result<Marker, WorkspaceError> {
     if !cfg!(target_os = "linux") {
         return Err(WorkspaceError::UnsupportedPlatform);
     }
     let (_, digest) = fixed_fixture()?;
     let workspace_id = random_id()?;
     let fixture_sha256 = hex(&digest);
-    let graph = if dag {
-        Some(graph_for(&workspace_id, &fixture_sha256)?)
-    } else {
-        None
+    // The entire scope and topology are validated before any directory,
+    // lock, database or marker is created. A selected plan is not authority.
+    let (format, graph) = match mode {
+        InitMode::Single => (FORMAT, None),
+        InitMode::Fixed => (
+            DAG_FORMAT,
+            Some(fixed_graph(&workspace_id, &fixture_sha256)?),
+        ),
+        InitMode::Fanout(draft) => (
+            FANOUT_FORMAT,
+            Some(fanout_graph(&workspace_id, &fixture_sha256, draft)?),
+        ),
+    };
+    let fanout_graph = match &graph {
+        Some(ReviewPlan::Fanout(g)) => Some(g.clone()),
+        _ => None,
     };
     let marker = Marker {
-        format: if dag {
-            DAG_FORMAT.into()
-        } else {
-            FORMAT.into()
-        },
+        format: format.into(),
         workspace_id,
         fixture_sha256,
-        connector_sha256: connector_hash(dag)?,
+        connector_sha256: connector_hash(graph.as_ref())?,
         graph_sha256: graph_hash(graph.as_ref())?,
+        fanout_graph,
     };
+    if serde_json::to_vec(&marker)
+        .map_err(|_| WorkspaceError::Storage)?
+        .len()
+        > MAX_MARKER_BYTES
+    {
+        return Err(WorkspaceError::InvalidMarker);
+    }
     create_private_dir(root)?;
     let root = root
         .canonicalize()
@@ -253,11 +310,11 @@ fn initialize_with_mode(root: &Path, dag: bool) -> Result<Marker, WorkspaceError
         global: 2,
     };
     let ledger = if let Some(plan) = graph {
-        let worker = RouteGrant::synthetic(&artifact_worker_descriptor(), 1)
+        let worker = RouteGrant::synthetic(plan.worker_descriptor(), 1)
             .map_err(|_| WorkspaceError::InvalidMarker)?;
-        let reviewer = RouteGrant::synthetic(&reviewer_descriptor(), 1)
+        let reviewer = RouteGrant::synthetic(plan.reviewer_descriptor(), 1)
             .map_err(|_| WorkspaceError::InvalidMarker)?;
-        Ledger::create_with_plan(
+        Ledger::create_with_review_plan(
             lock.db_path(),
             &marker.workspace_id,
             limits,
@@ -279,7 +336,7 @@ fn initialize_with_mode(root: &Path, dag: bool) -> Result<Marker, WorkspaceError
 }
 pub(crate) struct OpenWorkspace {
     pub marker: Marker,
-    pub graph: Option<FixedReviewGraph>,
+    pub graph: Option<ReviewPlan>,
     pub fixture: PathBuf,
     pub fingerprint: [u8; 32],
     pub workdir: PathBuf,
@@ -300,31 +357,45 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     let mut bytes = Vec::new();
     File::open(marker_path)
         .map_err(|_| WorkspaceError::InvalidMarker)?
-        .take(4097)
+        .take((MAX_MARKER_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| WorkspaceError::InvalidMarker)?;
-    if bytes.len() > 4096 {
+    if bytes.len() > MAX_MARKER_BYTES {
         return Err(WorkspaceError::InvalidMarker);
     }
     let marker: Marker =
         serde_json::from_slice(&bytes).map_err(|_| WorkspaceError::InvalidMarker)?;
-    let dag = match marker.format.as_str() {
-        FORMAT => false,
-        DAG_FORMAT => true,
-        _ => return Err(WorkspaceError::InvalidMarker),
-    };
-    if !valid_hex(&marker.workspace_id, 32)
-        || !valid_hex(&marker.fixture_sha256, 64)
-        || marker.connector_sha256 != connector_hash(dag)?
-    {
+    if !valid_hex(&marker.workspace_id, 32) || !valid_hex(&marker.fixture_sha256, 64) {
         return Err(WorkspaceError::InvalidMarker);
     }
-    let graph = if dag {
-        Some(graph_for(&marker.workspace_id, &marker.fixture_sha256)?)
-    } else {
-        None
+    let graph = match marker.format.as_str() {
+        FORMAT if marker.fanout_graph.is_none() && bytes.len() <= 4096 => None,
+        DAG_FORMAT if marker.fanout_graph.is_none() && bytes.len() <= 4096 => {
+            Some(fixed_graph(&marker.workspace_id, &marker.fixture_sha256)?)
+        }
+        FANOUT_FORMAT => {
+            let g = marker
+                .fanout_graph
+                .as_ref()
+                .ok_or(WorkspaceError::InvalidMarker)?;
+            g.validate().map_err(|_| WorkspaceError::InvalidMarker)?;
+            if g.workspace_epoch() != marker.workspace_id
+                || g.project_id() != PROJECT
+                || g.goal_id() != GOAL
+                || g.run_id() != RUN
+                || g.fixture_sha256() != marker.fixture_sha256
+                || g.worker_descriptor() != &multi_worker_descriptor()
+                || g.reviewer_descriptor() != &multi_reviewer_descriptor()
+            {
+                return Err(WorkspaceError::InvalidMarker);
+            }
+            Some(ReviewPlan::Fanout(g.clone()))
+        }
+        _ => return Err(WorkspaceError::InvalidMarker),
     };
-    if marker.graph_sha256 != graph_hash(graph.as_ref())? {
+    if marker.connector_sha256 != connector_hash(graph.as_ref())?
+        || marker.graph_sha256 != graph_hash(graph.as_ref())?
+    {
         return Err(WorkspaceError::InvalidMarker);
     }
     let (fixture, fingerprint) = fixed_fixture()?;
@@ -350,7 +421,7 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     // owner lock also prevents another live host from changing the ledger.
     private_ledger_paths(&root, true)?;
     let ledger =
-        Ledger::recover_with_plan(ownership.db_path(), &marker.workspace_id, graph.as_ref())
+        Ledger::recover_with_review_plan(ownership.db_path(), &marker.workspace_id, graph.as_ref())
             .map_err(|_| WorkspaceError::Storage)?;
     Ok(OpenWorkspace {
         marker,

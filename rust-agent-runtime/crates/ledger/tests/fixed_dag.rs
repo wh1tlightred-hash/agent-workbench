@@ -731,7 +731,15 @@ fn full_receipt_tail_requires_later_reviewer_reserve_but_allows_old_producer_evi
     }
     let prior: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
     assert_eq!(prior["receipts"].as_array().unwrap().len(), 256);
-    let spec = approve(&mut c, &graph, 2, 128, 129, "fixture:review", Some(h.key));
+    let spec = approve(
+        &mut c,
+        &graph,
+        2,
+        128,
+        129,
+        "fixture:review",
+        Some(h.key.clone()),
+    );
     let last = spec.envelope().identity.clone();
     ledger.reserve(other_req(1), spec, 1).unwrap();
     let mut forged: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
@@ -745,11 +753,24 @@ fn full_receipt_tail_requires_later_reviewer_reserve_but_allows_old_producer_evi
     // Positive control: actually stop the last reservation, rotating both
     // producer receipts out. All old reviewer rows/edges remain coherent.
     ledger.stop(other_req(2), &last).unwrap();
+    let previous_tail: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
+    assert_eq!(previous_tail["receipts"][0]["key"]["seq"], 3);
+    let third = RequestKey::new("dddddddddddddddddddddddddddddddd", 1).unwrap();
+    let spec = approve(&mut c, &graph, 2, 129, 130, "fixture:review", Some(h.key));
+    ledger.reserve(third.clone(), spec, 1).unwrap();
+    let mut missing_adjacent: serde_json::Value =
+        serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
+    missing_adjacent["receipts"] = previous_tail["receipts"].clone();
     drop(ledger);
     let ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
     assert_eq!(ledger.receipt(&req(2)).unwrap(), ReceiptStatus::Expired);
+    assert_eq!(ledger.receipt(&req(3)).unwrap(), ReceiptStatus::Expired);
     assert!(matches!(
-        ledger.receipt(&req(3)).unwrap(),
+        ledger.receipt(&req(4)).unwrap(),
+        ReceiptStatus::Applied(_)
+    ));
+    assert!(matches!(
+        ledger.receipt(&third).unwrap(),
         ReceiptStatus::Applied(_)
     ));
     assert!(matches!(
@@ -765,4 +786,98 @@ fn full_receipt_tail_requires_later_reviewer_reserve_but_allows_old_producer_evi
         Some(LedgerError::CorruptStore)
     );
     assert_eq!(raw_revision(&path), revision);
+    // The producer Activate is genuinely evicted here, but the immediately
+    // preceding reviewer attempt's Stop remains; its newer Reserve is missing.
+    write_snapshot(&path, &missing_adjacent);
+    assert_eq!(
+        Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).err(),
+        Some(LedgerError::CorruptStore)
+    );
+    assert_eq!(raw_revision(&path), revision);
+}
+
+#[test]
+fn actual_stage3_fixed_snapshot_and_receipts_keep_exact_serialization_and_replay() {
+    // This payload was generated from the exact pre-union Stage3 ledger source
+    // at d101e108, by its successful synthetic Worker -> Reviewer lifecycle.
+    // It contains only fixture metadata/digests/receipts, never artifact bytes.
+    let old = include_bytes!("legacy_fixed_stage3_snapshot.json");
+    assert_eq!(
+        sha256(old),
+        "f92d36ec0be5c77e7808ba339c84563ad9028586c306ee2fb5648a589f751844"
+    );
+    let before: serde_json::Value = serde_json::from_slice(old).unwrap();
+    let graph = plan(PIN);
+    let union = ReviewPlan::Fixed(graph.clone());
+    assert_eq!(
+        serde_json::to_vec(&union).unwrap(),
+        serde_json::to_vec(&graph).unwrap()
+    );
+    assert_eq!(union.digest().unwrap(), graph.digest().unwrap());
+    assert_eq!(before["plan"]["plan_sha256"], graph.digest().unwrap());
+    let temp = Temp::new();
+    let path = temp.file();
+    let initial = create(&path, &graph);
+    drop(initial);
+    // Install exact historical payload bytes in a disposable ledger file;
+    // Store's actual SQL schema/application marker are still checked.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE awb_run_snapshot SET payload=?1 WHERE id=1",
+        [old.as_slice()],
+    )
+    .unwrap();
+    drop(conn);
+    let prior_revision = raw_revision(&path);
+    assert_eq!(
+        Ledger::recover(&path, WORKSPACE).err(),
+        Some(LedgerError::Dependency)
+    );
+    assert_eq!(raw_revision(&path), prior_revision);
+    let mut ledger = Ledger::recover_with_plan(&path, WORKSPACE, Some(&graph)).unwrap();
+    let view = ledger.status().unwrap();
+    assert_eq!(view.plan, Some(&graph));
+    assert_eq!(view.review_plan, Some(&union));
+    let serialized = serde_json::to_value(view).unwrap();
+    assert_eq!(serialized["plan"], before["plan"]["graph"]);
+    assert!(serialized.get("review_plan").is_none());
+    let recovered: serde_json::Value = serde_json::from_slice(&snapshot_bytes(&path)).unwrap();
+    assert_eq!(recovered["plan"], before["plan"]);
+    assert_eq!(recovered["receipts"], before["receipts"]);
+    let revision = ledger.revision();
+    for seq in 1..=4 {
+        assert!(matches!(
+            ledger.receipt(&req(seq)).unwrap(),
+            ReceiptStatus::Applied(_)
+        ));
+    }
+    let mut historical = catalog();
+    let h = foreign_handoff(
+        &mut historical,
+        &graph,
+        1,
+        MARKER,
+        "fixture:artifact-success",
+    );
+    let replay = ledger
+        .reserve(
+            req(3),
+            approve(
+                &mut historical,
+                &graph,
+                2,
+                1,
+                2,
+                "fixture:review",
+                Some(h.key),
+            ),
+            1,
+        )
+        .unwrap();
+    assert!(replay.receipt.replayed && replay.prepared.is_none());
+    assert_eq!(ledger.dispatch_commits(), 2);
+    assert_eq!(ledger.revision(), revision);
+    drop(ledger);
+    let again = Ledger::recover_with_review_plan(&path, WORKSPACE, Some(&union)).unwrap();
+    assert_eq!(again.dispatch_commits(), 2);
 }

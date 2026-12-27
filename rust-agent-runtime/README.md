@@ -23,7 +23,7 @@ There is deliberately no operator override to declare old work absent.
 
 One synchronous host serializes catalog and dispatch. The fixed two-node
 producer/reviewer preview below has one explicit synthetic handoff; there is
-not yet a general DAG scheduler, configurable team, concurrent GUI cancellation,
+not yet a general DAG scheduler, arbitrary team/role editor, concurrent GUI cancellation,
 persistent catalog approvals, or full multi-agent workflow. A local JSON result
 alone is not a contract-approved handoff and cannot authorize downstream work. It is separate from the ledger; a crash
 between terminal CAS and file publication can leave a missing artifact (or a
@@ -178,3 +178,85 @@ This is a narrow fixed-DAG milestone, not a complete persisted team editor,
 parallel scheduler, durable catalog, real Agent adapter, or Windows process
 backend. There is no automatic review, real tool invocation, or dispatch to
 an external model.
+
+## Bounded configurable fanout preview (Linux only)
+
+Opt into a separate immutable multi-edge graph using one bounded JSON object
+on stdin followed by EOF. The program does not accept a file path from the
+JSON body or a user-supplied executable, descriptor, role, command or scenario
+instruction. For example, pass the following JSON to
+`awb-agent-runtime init-synthetic-fanout NEW_DIR`:
+
+```json
+{
+  "workers": [
+    {"job_id":17,"member_id":"worker-a"},
+    {"job_id":42,"member_id":"worker-b"}
+  ],
+  "reviewers": [
+    {"job_id":101,"member_id":"reviewer-a","worker_job_id":17},
+    {"job_id":102,"member_id":"reviewer-b","worker_job_id":17},
+    {"job_id":201,"member_id":"reviewer-c","worker_job_id":42}
+  ]
+}
+```
+
+Only one to four Workers and one to eight Reviewers are allowed, with unique
+nonzero job IDs and case-insensitive unique member IDs. Each Reviewer must
+depend on exactly one existing Worker. Workers have no predecessors.
+Fanout is allowed; fan-in, chains, arbitrary role assignment, arbitrary DAGs,
+cycles and external inputs/agents are not implemented. Invalid/oversized
+topology is rejected before creating a workspace. The validated canonical
+graph, descriptor pair and fixture pin are immutable and checked against
+both marker and ledger before recovery. Legacy single/fixed graph modes and
+their durable plan/receipt identity remain distinct.
+
+Open the workspace with `synthetic-session DIR`. The same explicit
+`review`/`execute` process applies to each assigned node: use a fixed
+Worker scenario (e.g. success, review_fail, failed, timeout, malformed), or
+Reviewer success (the fixture computes a deterministic pass/fail verdict).
+Each actual subprocess remains synchronous, bounded and explicitly
+authorized; the topology does not automatically schedule/spawn tasks.
+
+A completed Worker returns a `handoff_offers` array, one offer hash for
+each eligible Reviewer. Each hash binds the exact graph, producer dispatch,
+launch/event digests, declared content/wrapper and **one specific reader
+job/member**. Send `approve_handoff` with that exact hash. This grants only
+that reader in the current session; another Reviewer needs another explicit
+approval even if the artifact bytes match. Identical content from a different
+Worker is never equivalent provenance. Approved immutable content is stored
+once per producer and never replaced by a re-read or another artifact.
+Then explicitly review and execute the selected Reviewer node using its own
+work approval and new durable request IDs. Handoff approval itself never
+launches or writes a durable mutation receipt. On review/approval/reserve,
+the exact previously published bounded file/hash and current session proof
+are checked; missing/tampered/unsafe paths block its dependent edges.
+The reviewer predecessor is atomically persisted at reserve; true terminal
+producer declaration, exact event/launch and current authorization epoch
+are required. The sealed v2 launch carries the issuing Catalog's complete
+pinned graph digest and the ledger independently compares it with the
+selected durable plan. Matching only one node or edge cannot authorize launch
+under a different plan. The v2 fixture also must match the exact graph pin. Failed/Unknown or missing predecessor cannot be bypassed.
+Independent branches may proceed only when retained global/project slots allow.
+
+`ready`/`status` includes the checked `nodes` projection:
+`role`, `member_id`, `predecessor_job_id`, `latest_attempt`,
+`latest_phase`, `handoff_approval_in_session` and `readiness`.
+The latter distinguishes `ready_for_review`, `ready_for_retry_review`,
+`needs_handoff_approval`, `blocked_predecessor`, `blocked_session_authority`,
+`blocked_artifact_invalid`, `blocked_authorization`, `blocked_capacity`, `unknown_holds_slot`,
+`in_flight`, `completed`, `attempt_unavailable` and `attempt_limit`.
+`next_attempt` is proposed only for nodes ready for review/retry, and accounts
+for any consumed current-session launch watermark; it is not a launch permit.
+A disabled or stale-generation planned route is reported as blocked; an
+execute request rejected for this reason does not consume the reviewed
+approval, create a receipt or start a fixture.
+Current valid in-session offers can be recovered from status after a missed
+reply, but after restart they are gone. Durable facts survive; the genuine
+completion report and live handoff approvals do not. No old catalog/approval
+is reconstructed and no completed Worker automatically reexecutes. The prior
+fixed graph still returns its singular `handoff_offer` for compatibility.
+
+This is a finite layered synthetic collaboration graph, not a parallel
+scheduler or arbitrary plan executor. Real agents, tool/provider authorization,
+external effects and Windows process backend remain disabled.

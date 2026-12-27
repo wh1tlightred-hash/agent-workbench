@@ -6,8 +6,8 @@ use awb_agent_contract::{
     WireEnvelope, sha256,
 };
 use awb_synthetic_agent_cli::{
-    FIXTURE_MARKER, FixtureRoute, MAX_STDERR, MAX_STDOUT, RESULT_ARTIFACT_NAME, REVIEW_FAIL_MARKER,
-    Verdict, expected_review_verdict, validate_fixture_envelope,
+    FIXTURE_MARKER, MAX_STDERR, MAX_STDOUT, RESULT_ARTIFACT_NAME, REVIEW_FAIL_MARKER, Verdict,
+    expected_review_verdict, validate_fixture_envelope,
 };
 use std::{
     io::{self, Read, Write},
@@ -105,7 +105,7 @@ fn run() -> io::Result<bool> {
         }
         _ => {}
     }
-    if route == FixtureRoute::ArtifactWorker && scenario.starts_with("fixture:artifact-") {
+    if route.is_artifact_worker() && scenario.starts_with("fixture:artifact-") {
         let text = if scenario == "fixture:artifact-review-fail" {
             REVIEW_FAIL_MARKER
         } else if scenario == "fixture:artifact-wrong-body" {
@@ -170,7 +170,7 @@ fn run() -> io::Result<bool> {
         )?;
         return Ok(true);
     }
-    if route == FixtureRoute::Reviewer {
+    if route.is_reviewer() {
         let mut verdict = expected_review_verdict(&envelope).map_err(io::Error::other)?;
         match scenario.as_str() {
             "fixture:review-wrong-hash" => verdict.reviewed_sha256 = "0".repeat(64),

@@ -510,6 +510,15 @@ pub struct ConnectorDescriptor {
     pub capabilities: CapabilityManifest,
 }
 impl ConnectorDescriptor {
+    /// Reserved production fanout route family. Enrollment alone is never
+    /// authority: its launch must carry the catalog-pinned complete graph.
+    pub(crate) fn requires_fanout_graph(&self) -> bool {
+        self.version.eq_ignore_ascii_case("v2")
+            && (self
+                .id
+                .eq_ignore_ascii_case("awb-synthetic-artifact-worker")
+                || self.id.eq_ignore_ascii_case("awb-synthetic-reviewer"))
+    }
     pub fn validate(&self) -> Result<()> {
         if !id(&self.id) || !id(&self.version) || !id(&self.profile) {
             return Err(Error::Connector);
@@ -524,6 +533,21 @@ pub struct WireEnvelope {
     pub connector: ConnectorDescriptor,
     pub work: WireWorkOrder,
     pub launch_sha256: String,
+    /// Present only on the reserved v2 fanout routes. The hash is data on
+    /// the wire; authorization comes only from the private catalog seal.
+    /// Omission preserves exact prior v1 serialization and digest.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_graph_hash"
+    )]
+    pub graph_sha256: Option<String>,
+}
+fn present_graph_hash<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    // When present it must be an actual string, not explicit null.
+    String::deserialize(d).map(Some)
 }
 impl fmt::Debug for WireEnvelope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -541,13 +565,29 @@ impl WireEnvelope {
         decoded.validate()?;
         Ok(decoded)
     }
+    /// Public integrity calculation only. A recomputed hash or decoded
+    /// envelope never creates a LaunchSpec, a catalog graph pin, or a grant.
+    pub fn computed_launch_sha256(&self) -> Result<String> {
+        match self.graph_sha256.as_deref() {
+            Some(graph) => json_hash(&(
+                "awb-fanout-launch-v2",
+                &self.identity,
+                &self.connector,
+                &self.work,
+                graph,
+            )),
+            None => json_hash(&(&self.identity, &self.connector, &self.work)),
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         self.identity.validate()?;
         self.connector.validate()?;
         self.work.validate()?;
-        if self.identity.scope() != self.work.scope
+        if self.connector.requires_fanout_graph() != self.graph_sha256.is_some()
+            || self.graph_sha256.as_ref().is_some_and(|h| !hex(h, 64))
+            || self.identity.scope() != self.work.scope
             || self.identity.work_sha256 != json_hash(&self.work)?
-            || self.launch_sha256 != json_hash(&(&self.identity, &self.connector, &self.work))?
+            || self.launch_sha256 != self.computed_launch_sha256()?
         {
             return Err(Error::Body);
         }

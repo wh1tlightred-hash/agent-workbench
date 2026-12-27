@@ -1,19 +1,23 @@
 //! Synchronous, private synthetic session. One pending approval; no arbitrary
-//! executable, user tool, real source or external model. The fixed graph may
-//! hand off one exact synthetic result, with explicit session-only approval.
+//! executable, user tool, real source or external model. Bounded graphs may
+//! hand off exact synthetic results with explicit per-reader session approval.
 use crate::{
     artifact,
     workspace::{self, OpenWorkspace},
 };
 use awb_agent_contract::{
-    AgentStep, ArtifactRef, AttemptScope, ReviewCatalog, Role, RunReport, WorkOrder,
+    AgentStep, ArtifactRef, AttemptScope, ReviewCatalog, ReviewPlan, Role, RunReport, WorkOrder,
     WorkOrderDraft, sha256,
 };
 use awb_durable_agent_ledger::{Error as LedgerError, Phase, ReceiptStatus, RequestKey, Terminal};
 use awb_synthetic_agent_cli::{RESULT_ARTIFACT_NAME, SyntheticConnector, descriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path, sync::atomic::AtomicBool};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::atomic::AtomicBool,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,25 +71,32 @@ struct Review {
     approval_sha256: String,
     bound: Option<(String, u64, u64)>,
 }
+struct HandoffOffer {
+    approval_sha256: String,
+    reader: String,
+}
 struct HandoffCandidate {
-    // Own the genuine completed EventGate report; no deserialization or
-    // attempt to recreate this authority from a local artifact after restart.
+    // The genuine report is held once per producer. Each eligible reviewer
+    // has its own immutable approval digest; identical content isn't identity.
     report: RunReport,
     artifact: artifact::ArtifactReceipt,
-    approval_sha256: String,
+    offers: BTreeMap<u32, HandoffOffer>,
     preview_text: String,
 }
 impl HandoffCandidate {
-    fn offer(&self) -> Reply {
+    fn offer(&self, reviewer_job_id: u32, approved: bool) -> Reply {
         let completed = self.report.completion().ok_or("handoff_unavailable")?;
-        Ok(json!({"approval_sha256":self.approval_sha256,
-            "name":RESULT_ARTIFACT_NAME, "producer":completed.identity(),
-            "producer_launch_sha256":completed.launch_sha256(),
-            "producer_event_sha256":completed.event_sha256(),
-            "content_sha256":self.artifact.content_sha256,
-            "content_bytes":self.preview_text.len(),
+        let offer = self
+            .offers
+            .get(&reviewer_job_id)
+            .ok_or("handoff_unavailable")?;
+        Ok(json!({"approval_sha256":offer.approval_sha256,
+            "name":RESULT_ARTIFACT_NAME,"producer":completed.identity(),
+            "producer_launch_sha256":completed.launch_sha256(),"producer_event_sha256":completed.event_sha256(),
+            "content_sha256":self.artifact.content_sha256,"content_bytes":self.preview_text.len(),
             "preview_text":self.preview_text,"artifact":self.artifact,
-            "reader":workspace::REVIEWER_MEMBER,"session_only":true}))
+            "reviewer_job_id":reviewer_job_id,"reader":offer.reader,
+            "approved_in_session":approved,"session_only":true}))
     }
 }
 pub struct RuntimeSession {
@@ -93,8 +104,12 @@ pub struct RuntimeSession {
     catalog: ReviewCatalog,
     connector: SyntheticConnector,
     pending: Option<Review>,
-    handoff: Option<HandoffCandidate>,
-    approved_handoff: Option<ArtifactRef>,
+    handoffs: BTreeMap<u32, HandoffCandidate>,
+    approved_handoffs: BTreeMap<u32, ArtifactRef>,
+    // A locally sealed launch consumes the catalog watermark even if durable
+    // reservation subsequently refuses/has uncertain outcome. Readiness
+    // reflects that volatile limit without pretending it is durable history.
+    consumed_attempts: BTreeMap<u32, u32>,
 }
 impl RuntimeSession {
     pub fn open(root: &Path) -> Result<Self, &'static str> {
@@ -115,6 +130,11 @@ impl RuntimeSession {
             catalog
                 .register_connector(graph.reviewer_descriptor().clone())
                 .map_err(|_| "catalog_invalid")?;
+            if let ReviewPlan::Fanout(g) = graph {
+                catalog
+                    .register_fanout_graph(g)
+                    .map_err(|_| "catalog_invalid")?;
+            }
         } else {
             catalog
                 .register_connector(descriptor())
@@ -131,25 +151,134 @@ impl RuntimeSession {
             catalog,
             connector,
             pending: None,
-            handoff: None,
-            approved_handoff: None,
+            handoffs: BTreeMap::new(),
+            approved_handoffs: BTreeMap::new(),
+            consumed_attempts: BTreeMap::new(),
         })
     }
     pub fn ready(&self) -> Reply {
+        self.status_reply("ready")
+    }
+    fn status_reply(&self, event: &str) -> Reply {
+        let view = self
+            .workspace
+            .ledger
+            .status()
+            .map_err(|_| "ledger_status_failed")?;
+        // Readiness is a bounded projection of current checked durable state
+        // and live in-session grants. It is never a permit or an auto-launch.
+        let mut nodes = Vec::new();
+        let mut offers = Vec::new();
+        if let Some(graph) = &self.workspace.graph {
+            for job in graph.job_ids() {
+                let role = graph.role_for(job).map_err(|_| "invalid_graph_task")?;
+                let base_scope = graph.task_scope(job, 1).map_err(|_| "invalid_graph_task")?;
+                let predecessor = graph.predecessor(job).map_err(|_| "invalid_graph_task")?;
+                let latest = view
+                    .runs
+                    .iter()
+                    .filter(|r| r.identity().job_id == job)
+                    .max_by_key(|r| r.identity().attempt);
+                let latest_phase = latest.map(|r| r.phase());
+                let latest_attempt = latest.map(|r| r.identity().attempt);
+                let watermark = latest_attempt
+                    .into_iter()
+                    .chain(self.consumed_attempts.get(&job).copied())
+                    .max();
+                let candidate_attempt = watermark.map_or(Some(1), |a| a.checked_add(1));
+                let approved = self.approved_handoffs.contains_key(&job);
+                let readiness = match latest_phase {
+                    Some(Phase::Terminal {
+                        outcome: Terminal::Completed,
+                    }) => "completed",
+                    Some(Phase::Unknown { .. }) => "unknown_holds_slot",
+                    Some(
+                        Phase::Reserved | Phase::LaunchCommitted | Phase::Running | Phase::Stopping,
+                    ) => "in_flight",
+                    _ => {
+                        // If predecessor is durable Completed but no actual
+                        // current-session receipt survives, describe it as blocked,
+                        // not ready; disk/history cannot recreate approval.
+                        let blocked = if let Some(producer) = predecessor {
+                            let completed = view.runs.iter().any(|r| {
+                                r.identity().job_id == producer
+                                    && r.phase()
+                                        == (Phase::Terminal {
+                                            outcome: Terminal::Completed,
+                                        })
+                            });
+                            if !completed {
+                                Some("blocked_predecessor")
+                            } else if !self.handoffs.contains_key(&producer) {
+                                Some("blocked_session_authority")
+                            } else if self.checked_handoff_text(producer).is_err() {
+                                Some("blocked_artifact_invalid")
+                            } else if !approved {
+                                Some("needs_handoff_approval")
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(reason) = blocked {
+                            reason
+                        } else if let Some(attempt) = candidate_attempt {
+                            let scope = graph
+                                .task_scope(job, attempt)
+                                .map_err(|_| "invalid_graph_task")?;
+                            match self
+                                .workspace
+                                .ledger
+                                .check_reservation_available_at(&scope, 1)
+                            {
+                                Ok(()) if watermark.is_some() => "ready_for_retry_review",
+                                Ok(()) => "ready_for_review",
+                                Err(LedgerError::Capacity | LedgerError::Limit) => {
+                                    "blocked_capacity"
+                                }
+                                Err(LedgerError::Authorization) => "blocked_authorization",
+                                Err(LedgerError::Dependency) => "blocked_session_authority",
+                                Err(LedgerError::DuplicateAttempt) => "attempt_unavailable",
+                                Err(_) => return Err("reservation_status_unavailable"),
+                            }
+                        } else {
+                            "attempt_limit"
+                        }
+                    }
+                };
+                let next_attempt =
+                    if matches!(readiness, "ready_for_review" | "ready_for_retry_review") {
+                        candidate_attempt
+                    } else {
+                        None
+                    };
+                nodes.push(json!({"job_id":job,"member_id":base_scope.member_id,"role":role,
+                    "predecessor_job_id":predecessor,"latest_attempt":latest_attempt,"latest_phase":latest_phase,
+                    "next_attempt":next_attempt,"handoff_approval_in_session":approved,"readiness":readiness}));
+            }
+            for (producer, h) in &self.handoffs {
+                // A status offer can recover a lost response only in this
+                // exact session; never present a changed/missing file as valid.
+                if self.checked_handoff_text(*producer).is_ok() {
+                    for reviewer in h.offers.keys() {
+                        offers.push(
+                            h.offer(*reviewer, self.approved_handoffs.contains_key(reviewer))?,
+                        );
+                    }
+                }
+            }
+        }
         Ok(
-            json!({"ok":true,"event":"ready","workspace_id":self.workspace.marker.workspace_id,
+            json!({"ok":true,"event":event,"workspace_id":self.workspace.marker.workspace_id,
             "graph_sha256":self.workspace.marker.graph_sha256,
-            "handoff_approval_in_session":self.approved_handoff.is_some(),
-            "view":self.workspace.ledger.status().map_err(|_|"ledger_status_failed")?}),
+            "handoff_approval_in_session":!self.approved_handoffs.is_empty(),"nodes":nodes,
+            "handoff_offers":offers,"view":view}),
         )
     }
     pub fn handle(&mut self, cmd: Command) -> Reply {
         match cmd {
-            Command::Status => Ok(
-                json!({"ok":true,"event":"status","graph_sha256":self.workspace.marker.graph_sha256,
-            "handoff_approval_in_session":self.approved_handoff.is_some(),
-            "view":self.workspace.ledger.status().map_err(|_|"ledger_status_failed")?}),
-            ),
+            Command::Status => self.status_reply("status"),
             Command::Review {
                 job_id,
                 attempt,
@@ -181,8 +310,11 @@ impl RuntimeSession {
     // Current local file stability is checked at user approval, reviewer review
     // and immediately before reviewer reservation. The verified published
     // wrapper is never used to synthesize CompletionReceipt authority.
-    fn checked_handoff_text(&self) -> Result<String, &'static str> {
-        let h = self.handoff.as_ref().ok_or("handoff_unavailable")?;
+    fn checked_handoff_text(&self, producer_job: u32) -> Result<String, &'static str> {
+        let h = self
+            .handoffs
+            .get(&producer_job)
+            .ok_or("handoff_unavailable")?;
         let completed = h.report.completion().ok_or("handoff_unavailable")?;
         let view = self
             .workspace
@@ -212,33 +344,60 @@ impl RuntimeSession {
         Ok(text)
     }
     fn approve_handoff(&mut self, approval: &str) -> Reply {
-        if self.workspace.graph.is_none() {
+        let graph = self.workspace.graph.as_ref().ok_or("handoff_unavailable")?;
+        if self.handoffs.is_empty() {
             return Err("handoff_unavailable");
         }
-        let h = self.handoff.as_ref().ok_or("handoff_unavailable")?;
-        if h.approval_sha256 != approval {
+        let mut matches = self.handoffs.iter().flat_map(|(producer, h)| {
+            h.offers
+                .iter()
+                .filter(move |(_, offer)| offer.approval_sha256 == approval)
+                .map(move |(reviewer, offer)| (*producer, *reviewer, offer))
+        });
+        let (producer, reviewer, offer) = matches.next().ok_or("handoff_approval_mismatch")?;
+        if matches.next().is_some() {
             return Err("handoff_approval_mismatch");
         }
-        let text = self.checked_handoff_text()?;
-        if let Some(reference) = &self.approved_handoff {
-            // Idempotent in this session only; not a durable mutation receipt.
-            return Ok(json!({"ok":true,"event":"handoff_approved","replayed":true,
-                "session_only":true,"reference":reference,"process_spawned":false}));
+        if graph
+            .predecessor(reviewer)
+            .map_err(|_| "invalid_graph_task")?
+            != Some(producer)
+        {
+            return Err("handoff_approval_rejected");
         }
-        let h = self.handoff.as_ref().ok_or("handoff_unavailable")?;
+        let text = self.checked_handoff_text(producer)?;
+        let h = self.handoffs.get(&producer).ok_or("handoff_unavailable")?;
         let completed = h.report.completion().ok_or("handoff_unavailable")?;
-        let reference = self
-            .catalog
-            .approve_handoff(
+        if let Some(reference) = self.approved_handoffs.get(&reviewer) {
+            if reference.producer_dispatch_id != completed.identity().dispatch_id
+                || reference.sha256 != sha256(text.as_bytes())
+            {
+                return Err("handoff_approval_rejected");
+            }
+            return Ok(
+                json!({"ok":true,"event":"handoff_approved","replayed":true,"reviewer_job_id":reviewer,
+                "reader":offer.reader,"session_only":true,"reference":reference,"process_spawned":false}),
+            );
+        }
+        let reference = match graph {
+            ReviewPlan::Fixed(_) => self.catalog.approve_handoff(
                 completed,
                 RESULT_ARTIFACT_NAME,
                 text,
-                BTreeSet::from([workspace::REVIEWER_MEMBER.to_owned()]),
-            )
-            .map_err(|_| "handoff_approval_rejected")?;
-        let reply = json!({"ok":true,"event":"handoff_approved","replayed":false,
-            "session_only":true,"reference":reference,"process_spawned":false});
-        self.approved_handoff = Some(reference);
+                BTreeSet::from([offer.reader.clone()]),
+            ),
+            ReviewPlan::Fanout(g) => self.catalog.approve_fanout_handoff(
+                g,
+                completed,
+                RESULT_ARTIFACT_NAME,
+                text,
+                reviewer,
+            ),
+        }
+        .map_err(|_| "handoff_approval_rejected")?;
+        let reply = json!({"ok":true,"event":"handoff_approved","replayed":false,"reviewer_job_id":reviewer,
+            "reader":offer.reader,"session_only":true,"reference":reference,"process_spawned":false});
+        self.approved_handoffs.insert(reviewer, reference);
         Ok(reply)
     }
     fn review(&mut self, job_id: u32, attempt: u32, scenario: Scenario) -> Reply {
@@ -266,29 +425,39 @@ impl RuntimeSession {
                 let scope = graph
                     .task_scope(job_id, attempt)
                     .map_err(|_| "invalid_graph_task")?;
-                match job_id {
-                    1 => {
+                let role = graph.role_for(job_id).map_err(|_| "invalid_graph_task")?;
+                match role {
+                    Role::Worker => {
                         let instruction = if scenario == Scenario::Success {
                             "fixture:artifact-success"
                         } else {
                             scenario.instruction()
                         };
-                        (scope, Role::Worker, instruction, vec![], vec![])
+                        (scope, role, instruction, vec![], vec![])
                     }
-                    2 => {
+                    Role::Reviewer => {
                         if scenario != Scenario::Success {
                             return Err("invalid_reviewer_scenario");
                         }
+                        let producer = graph
+                            .predecessor(job_id)
+                            .map_err(|_| "invalid_graph_task")?
+                            .ok_or("invalid_graph_task")?;
                         let reference = self
-                            .approved_handoff
-                            .as_ref()
+                            .approved_handoffs
+                            .get(&job_id)
                             .ok_or("handoff_unavailable")?;
-                        self.checked_handoff_text()?;
+                        let text = self.checked_handoff_text(producer)?;
+                        if reference.key.job_id != producer
+                            || reference.sha256 != sha256(text.as_bytes())
+                        {
+                            return Err("handoff_artifact_invalid");
+                        }
                         (
                             scope,
-                            Role::Reviewer,
+                            role,
                             "fixture:review",
-                            vec![1],
+                            vec![producer],
                             vec![reference.key.clone()],
                         )
                     }
@@ -345,7 +514,7 @@ impl RuntimeSession {
             "dispatch_id":dispatch_id,"job_id":job_id,"attempt":attempt,"scenario":scenario,"role":role,
             "member_id":scope.member_id,"depends":depends,"graph_sha256":self.workspace.marker.graph_sha256,
             "work_sha256":order.work_sha256(),"fixture_sha256":self.workspace.marker.fixture_sha256,
-            "handoff":if role==Role::Reviewer{self.approved_handoff.as_ref()}else{None},
+            "handoff":if role==Role::Reviewer{self.approved_handoffs.get(&job_id)}else{None},
             "process_spawned":false});
         self.pending = Some(Review {
             scope,
@@ -443,21 +612,37 @@ impl RuntimeSession {
         } else {
             None
         };
-        if dag_job == Some(2) {
-            // Check actual immutable producer bytes again before committing
-            // the reviewer edge. A stored link/review hash is not approval.
-            if self.approved_handoff.is_none() {
-                return Err("handoff_unavailable");
+        let dag_role = match (&self.workspace.graph, dag_job) {
+            (Some(graph), Some(job)) => {
+                Some(graph.role_for(job).map_err(|_| "invalid_graph_task")?)
             }
-            self.checked_handoff_text()?;
+            (None, None) => None,
+            _ => return Err("invalid_graph_task"),
+        };
+        if dag_role == Some(Role::Reviewer) {
+            let job = dag_job.ok_or("invalid_graph_task")?;
+            let graph = self.workspace.graph.as_ref().ok_or("invalid_graph_task")?;
+            let producer = graph
+                .predecessor(job)
+                .map_err(|_| "invalid_graph_task")?
+                .ok_or("invalid_graph_task")?;
+            let reference = self
+                .approved_handoffs
+                .get(&job)
+                .ok_or("handoff_unavailable")?;
+            let text = self.checked_handoff_text(producer)?;
+            if reference.key.job_id != producer || reference.sha256 != sha256(text.as_bytes()) {
+                return Err("handoff_artifact_invalid");
+            }
         }
         let pending = self.pending.as_mut().ok_or("fresh_review_required")?;
         // A deterministic admission rejection must not consume the catalog
         // approval/watermark or bind a request with no durable receipt.
         self.workspace
             .ledger
-            .check_reservation_available(&pending.scope)
+            .check_reservation_available_at(&pending.scope, 1)
             .map_err(|e| match e {
+                LedgerError::Authorization => "authorization_unavailable",
                 LedgerError::Capacity
                 | LedgerError::DuplicateAttempt
                 | LedgerError::Limit
@@ -468,8 +653,10 @@ impl RuntimeSession {
         pending.bound = Some((client.to_owned(), reserve_seq, activate_seq));
         let dispatch_id = pending.dispatch_id.clone();
         let route = match (&self.workspace.graph, dag_job) {
-            (Some(graph), Some(1)) => graph.worker_descriptor().clone(),
-            (Some(graph), Some(2)) => graph.reviewer_descriptor().clone(),
+            (Some(graph), Some(job)) => graph
+                .descriptor_for(job)
+                .map_err(|_| "invalid_graph_task")?
+                .clone(),
             (None, None) => descriptor(),
             _ => return Err("invalid_graph_task"),
         };
@@ -482,6 +669,10 @@ impl RuntimeSession {
                 &dispatch_id,
             )
             .map_err(|_| "approval_rejected")?;
+        if dag_job.is_some() {
+            self.consumed_attempts
+                .insert(pending.scope.job_id, pending.scope.attempt);
+        }
         let reservation = self
             .workspace
             .ledger
@@ -510,6 +701,7 @@ impl RuntimeSession {
         let mut local_artifact = None;
         let mut artifact_error = None;
         let mut handoff_offer = None;
+        let mut handoff_offers = Vec::new();
         let review_verdict = finished
             .review_verdict()
             .map(serde_json::to_value)
@@ -520,7 +712,7 @@ impl RuntimeSession {
                 outcome: Terminal::Completed,
             })
         {
-            let text = if dag_job == Some(2) {
+            let text = if dag_role == Some(Role::Reviewer) {
                 review_verdict
                     .as_ref()
                     .map(serde_json::to_string)
@@ -543,7 +735,7 @@ impl RuntimeSession {
                 if let Some(event_hash) = run.event_sha256() {
                     // A DAG producer must have the real validated declaration
                     // *and* a genuine completion receipt matching terminal CAS.
-                    let declared_ok = if dag_job == Some(1) {
+                    let declared_ok = if dag_role == Some(Role::Worker) {
                         finished.declared_artifact().is_some_and(|a| {
                             a.name == RESULT_ARTIFACT_NAME
                                 && a.bytes == text.len() as u64
@@ -571,7 +763,7 @@ impl RuntimeSession {
                         ) {
                             Ok(r) => {
                                 local_artifact = Some(r.clone());
-                                if dag_job == Some(1) {
+                                if dag_role == Some(Role::Worker) {
                                     let report = finished
                                         .settlement
                                         .report
@@ -579,32 +771,80 @@ impl RuntimeSession {
                                         .ok_or("completed_report_missing")?;
                                     let receipt =
                                         report.completion().ok_or("completed_report_missing")?;
-                                    let approval_sha256 = sha256(
-                                        &serde_json::to_vec(&(
-                                            "awb-synthetic-explicit-handoff-v1",
-                                            &self.workspace.marker.graph_sha256,
-                                            receipt.identity(),
-                                            receipt.launch_sha256(),
-                                            receipt.event_sha256(),
-                                            RESULT_ARTIFACT_NAME,
-                                            &r.relative_path,
-                                            &r.sha256,
-                                            r.bytes,
-                                            &r.content_sha256,
-                                            text.len(),
-                                            workspace::REVIEWER_MEMBER,
-                                        ))
-                                        .map_err(|_| "handoff_encoding_failed")?,
-                                    );
+                                    let job = dag_job.ok_or("invalid_graph_task")?;
+                                    let graph = self
+                                        .workspace
+                                        .graph
+                                        .as_ref()
+                                        .ok_or("invalid_graph_task")?;
+                                    let mut offers = BTreeMap::new();
+                                    for reviewer in
+                                        graph.successors(job).map_err(|_| "invalid_graph_task")?
+                                    {
+                                        let scope = graph
+                                            .task_scope(reviewer, 1)
+                                            .map_err(|_| "invalid_graph_task")?;
+                                        // Keep fixed v1 offer identity semantics; v2
+                                        // binds the specific reader job and member.
+                                        let bytes = match graph {
+                                            ReviewPlan::Fixed(_) => serde_json::to_vec(&(
+                                                "awb-synthetic-explicit-handoff-v1",
+                                                &self.workspace.marker.graph_sha256,
+                                                receipt.identity(),
+                                                receipt.launch_sha256(),
+                                                receipt.event_sha256(),
+                                                RESULT_ARTIFACT_NAME,
+                                                &r.relative_path,
+                                                &r.sha256,
+                                                r.bytes,
+                                                &r.content_sha256,
+                                                text.len(),
+                                                scope.member_id.as_str(),
+                                            )),
+                                            ReviewPlan::Fanout(_) => serde_json::to_vec(&(
+                                                "awb-synthetic-explicit-handoff-v2",
+                                                &self.workspace.marker.graph_sha256,
+                                                receipt.identity(),
+                                                receipt.launch_sha256(),
+                                                receipt.event_sha256(),
+                                                RESULT_ARTIFACT_NAME,
+                                                &r.relative_path,
+                                                &r.sha256,
+                                                r.bytes,
+                                                &r.content_sha256,
+                                                text.len(),
+                                                reviewer,
+                                                &scope.member_id,
+                                            )),
+                                        }
+                                        .map_err(|_| "handoff_encoding_failed")?;
+                                        offers.insert(
+                                            reviewer,
+                                            HandoffOffer {
+                                                approval_sha256: sha256(&bytes),
+                                                reader: scope.member_id,
+                                            },
+                                        );
+                                    }
                                     let candidate = HandoffCandidate {
                                         report,
                                         artifact: r,
-                                        approval_sha256,
+                                        offers,
                                         preview_text: text,
                                     };
-                                    handoff_offer = Some(candidate.offer()?);
-                                    self.handoff = Some(candidate);
-                                    self.approved_handoff = None;
+                                    for reviewer in candidate.offers.keys() {
+                                        let offer = candidate.offer(*reviewer, false)?;
+                                        if matches!(graph, ReviewPlan::Fixed(_)) {
+                                            handoff_offer = Some(offer.clone());
+                                        }
+                                        handoff_offers.push(offer);
+                                    }
+                                    // The newly completed producer cannot replace
+                                    // another branch or revoke broadened readers.
+                                    if self.handoffs.contains_key(&job) {
+                                        return Err("completed_handoff_already_present");
+                                    }
+                                    self.handoffs.insert(job, candidate);
                                 }
                             }
                             Err(_) => artifact_error = Some("artifact_publication_failed_no_retry"),
@@ -624,7 +864,7 @@ impl RuntimeSession {
             "cleanup_root_reaped":finished.cleanup_root_reaped(),
             "cleanup_group_signal":finished.cleanup_group_signal().map(|outcome|outcome.as_str()),
             "connector_error":finished.error().map(|e|format!("{e:?}")),"artifact":local_artifact,
-            "artifact_error":artifact_error,"handoff_offer":handoff_offer,"review_verdict":review_verdict}),
+            "artifact_error":artifact_error,"handoff_offer":handoff_offer,"handoff_offers":handoff_offers,"review_verdict":review_verdict}),
         )
     }
 }

@@ -71,3 +71,51 @@ are data only, not permission. No local file, persisted reference or arbitrary
 wire text can recreate a catalog handoff on restart. This preview explicitly
 requires a live trusted same-session approval/evidence chain. No real Agent,
 tool, model, private data, or filesystem artifact access.
+
+## Bounded configurable synthetic fanout
+
+FanoutGraphDraft accepts only worker/reviewer node IDs/member assignments,
+each reviewer with exactly one worker_job_id. FanoutReviewGraph derives an
+immutable sorted team roster, caps 1–4 Worker roots / 1–8 Reviewer leaves,
+unique positive job IDs and unique case-insensitive member IDs. It validates
+strict canonical persisted shape and pins exact v2 public bundled synthetic
+route descriptors and fixture digest. No cycle/fanin/other role, free-form
+instruction, direct source or arbitrary route/path supported. ReviewPlan
+is a strict format-discriminated-by-inner-shape union; legacy fixed graph
+serialization and digest stay unchanged. Decoding graph data is not approval.
+
+The host pins a freshly scoped ReviewCatalog via register_fanout_graph
+after both exact descriptors are registered, before reviewing/approving
+any attempt. Pinned graph validates every order and envelope; legacy
+approve_handoff with a caller-selected reader set is denied in fanout.
+approve_fanout_handoff requires genuine live completion receipt, exact
+declared bytes and immutable reference, and the explicit target reviewer
+job in the same pinned graph. A second approved reader adds only that
+reader to the existing identical artifact, never replaces content or
+inherently approves the whole fanout; same reader replay returns the same
+reference. Existing legacy duplicate-key semantics remain unchanged.
+
+The actual ledger must independently match the full declared predecessor
+identity, launch/event digest and terminal declaration with same-owner
+live authorization; no permission is restored from persisted graph or
+reference after restart. Existing host has no automatic scheduler, real
+Agent, arbitrary CLI, cancellation/reconciliation or private source in
+this preview. See the integration and connector tests for actual process
+behavior; pure contract tests alone do not establish it.
+
+### Whole-graph v2 launch seal
+
+Reserved v2 fanout routes cannot issue a LaunchSpec without an immutable,
+fresh catalog graph pin. The privately issued LaunchSpec and EventGate
+carry the exact canonical whole graph SHA-256. The v2 envelope's launch
+digest adds a domain-separated prefix and the immutable pinned graph hash;
+the optional field is omitted for all legacy routes, whose serialization
+and launch digest tuple are unchanged. A hash or rehashed wire envelope is
+not authority. Reservation must compare the catalog-issued graph hash to the
+admitted ledger plan before mutation; activation and pre-Running checks
+must preserve the same seal. A same-slot or same-edge envelope from a
+different complete graph cannot authorize work. Completion and artifact
+handoff remain bound to the exact pinned graph and accepted event evidence.
+New fanout drafts and their nodes require named JSON objects (not Serde
+positional arrays); duplicate/unknown fields are rejected without lossy
+JSON value conversion. Legacy fixed graph serialization is unchanged.

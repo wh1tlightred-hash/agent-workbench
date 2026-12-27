@@ -994,7 +994,7 @@ fn graph_draft(
 }
 fn recompute_envelope(e: &mut WireEnvelope) {
     e.identity.work_sha256 = sha256(&serde_json::to_vec(&e.work).unwrap());
-    e.launch_sha256 = sha256(&serde_json::to_vec(&(&e.identity, &e.connector, &e.work)).unwrap());
+    e.launch_sha256 = e.computed_launch_sha256().unwrap();
 }
 
 #[test]
@@ -1223,4 +1223,812 @@ fn fixed_graph_exact_artifact_provenance_uses_accepted_dispatch_event_digest() {
     let (real_envelope, gate) = c.start_synthetic(spec, &r).unwrap();
     assert_eq!(c.revalidate_started(&gate, &relabeled), Err(Error::Body));
     assert!(c.revalidate_started(&gate, &real_envelope).is_ok());
+}
+
+fn fanout_descriptor(worker: bool) -> ConnectorDescriptor {
+    ConnectorDescriptor {
+        id: if worker {
+            "awb-synthetic-artifact-worker".into()
+        } else {
+            "awb-synthetic-reviewer".into()
+        },
+        version: "v2".into(),
+        profile: "isolated-fixture".into(),
+        capabilities: CapabilityManifest {
+            mode: ConnectorMode::SyntheticProcess,
+            structured_events: true,
+            supports_cancel: true,
+            allowed_channels: BTreeSet::from([OutputChannel::Agent]),
+            max_sensitivity: Sensitivity::Public,
+            max_events: 64,
+            max_output_bytes: 8192,
+            max_artifacts: u16::from(worker),
+            timeout_ms: 3000,
+        },
+    }
+}
+fn fanout_draft() -> FanoutGraphDraft {
+    // Intentionally unsorted, including reviewer job 2 < worker job 10.
+    FanoutGraphDraft {
+        workers: vec![
+            WorkerNode {
+                job_id: 20,
+                member_id: "dave".into(),
+            },
+            WorkerNode {
+                job_id: 10,
+                member_id: "alice".into(),
+            },
+        ],
+        reviewers: vec![
+            ReviewerNode {
+                job_id: 40,
+                member_id: "erin".into(),
+                worker_job_id: 20,
+            },
+            ReviewerNode {
+                job_id: 30,
+                member_id: "charlie".into(),
+                worker_job_id: 10,
+            },
+            ReviewerNode {
+                job_id: 2,
+                member_id: "bob".into(),
+                worker_job_id: 10,
+            },
+        ],
+    }
+}
+fn fanout_graph(d: FanoutGraphDraft) -> Result<FanoutReviewGraph> {
+    FanoutReviewGraph::new(
+        EPOCH,
+        "p",
+        "g",
+        "run",
+        d,
+        fanout_descriptor(true),
+        fanout_descriptor(false),
+        &sha256(b"fixture v2"),
+    )
+}
+fn fanout_cat(graph: &FanoutReviewGraph) -> ReviewCatalog {
+    let mut cat = ReviewCatalog::new(EPOCH, "p", "g").unwrap();
+    cat.register_connector(graph.worker_descriptor().clone())
+        .unwrap();
+    cat.register_connector(graph.reviewer_descriptor().clone())
+        .unwrap();
+    cat.register_fanout_graph(graph).unwrap();
+    cat
+}
+fn complete_fanout_worker(
+    cat: &mut ReviewCatalog,
+    graph: &FanoutReviewGraph,
+    job: u32,
+    attempt: u32,
+    dispatch: u32,
+    body: &str,
+) -> RunReport {
+    let scope = graph.task_scope(job, attempt).unwrap();
+    let order = cat
+        .review_work_order(graph_draft(
+            &scope,
+            Role::Worker,
+            "fixture:artifact-success",
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+    let route = graph.worker_descriptor();
+    let spec = cat
+        .approve_launch(
+            order,
+            &scope,
+            (&route.id, &route.version, &route.profile),
+            &id(dispatch),
+        )
+        .unwrap();
+    assert!(graph.validate_envelope(spec.envelope()).is_ok());
+    let (wire, mut gate) = cat.start_synthetic(spec, &scope).unwrap();
+    for (seq, kind) in [
+        EventKind::Session {
+            session_id: "session".into(),
+        },
+        EventKind::Output {
+            channel: OutputChannel::Agent,
+            text: body.into(),
+        },
+        EventKind::Artifact {
+            name: "result.txt".into(),
+            bytes: body.len() as u64,
+            sha256: sha256(body.as_bytes()),
+        },
+        EventKind::Final {
+            outcome: Outcome::Completed,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        gate.push_line(&event(&wire, seq as u64 + 1, kind)).unwrap();
+    }
+    gate.finish(ProcessObservation::ExitSuccess)
+}
+
+#[test]
+fn bounded_fanout_topology_roster_and_plan_serialization_fail_closed() {
+    let graph = fanout_graph(fanout_draft()).unwrap();
+    assert_eq!(graph.job_ids(), vec![2, 10, 20, 30, 40]);
+    assert_eq!(graph.predecessor(2), Ok(Some(10)));
+    assert_eq!(graph.predecessor(10), Ok(None));
+    assert_eq!(graph.successors(10), Ok(vec![2, 30]));
+    assert_eq!(graph.successors(20), Ok(vec![40]));
+    assert_eq!(graph.successors(2), Err(Error::Dependency));
+    assert_eq!(graph.task_scope(2, 1).unwrap().member_id, "bob");
+    assert_eq!(graph.task_scope(2, 0), Err(Error::Scope));
+    assert_eq!(graph.role_for(10), Ok(Role::Worker));
+    assert_eq!(graph.role_for(2), Ok(Role::Reviewer));
+    assert_eq!(graph.members().len(), 5);
+    assert_eq!(graph.members()[0].member_id, "alice");
+    assert_eq!(graph.members()[0].role, TeamRole::Worker);
+    let mut reordered = fanout_draft();
+    reordered.workers.reverse();
+    reordered.reviewers.reverse();
+    assert_eq!(graph, fanout_graph(reordered).unwrap());
+
+    // A worker may have no outgoing edge as long as the overall graph
+    // includes a reviewer; it cannot generate an unrelated handoff grant.
+    let mut standalone = fanout_draft();
+    standalone.workers.push(WorkerNode {
+        job_id: 80,
+        member_id: "zed".into(),
+    });
+    assert_eq!(fanout_graph(standalone).unwrap().successors(80), Ok(vec![]));
+
+    let encoded = serde_json::to_vec(&graph).unwrap();
+    let plan = ReviewPlan::Fanout(graph.clone());
+    assert_eq!(serde_json::to_vec(&plan).unwrap(), encoded);
+    let decoded: ReviewPlan = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, plan);
+    assert_eq!(decoded.digest().unwrap(), graph.digest().unwrap());
+
+    // Legacy graph serialization/digest is unchanged by the union.
+    let fixed = fixed_graph();
+    let fixed_bytes = serde_json::to_vec(&fixed).unwrap();
+    let fixed_plan = ReviewPlan::Fixed(fixed.clone());
+    assert_eq!(serde_json::to_vec(&fixed_plan).unwrap(), fixed_bytes);
+    let parsed: ReviewPlan = serde_json::from_slice(&fixed_bytes).unwrap();
+    assert_eq!(parsed, fixed_plan);
+    assert_eq!(parsed.digest().unwrap(), fixed.digest().unwrap());
+    assert_eq!(parsed.predecessor(REVIEWER_JOB), Ok(Some(WORKER_JOB)));
+    assert_eq!(parsed.job_ids(), vec![WORKER_JOB, REVIEWER_JOB]);
+
+    // Both raw duplicate known fields and unknown/mixed shape data are denied.
+    // Test untagged union's Content deserializer, not a lossy Value round trip.
+    for input in [&encoded, &fixed_bytes] {
+        let text = String::from_utf8(input.clone()).unwrap();
+        let duplicate = format!("{{\"format\":\"garbage\",{}", &text[1..]);
+        assert!(serde_json::from_str::<ReviewPlan>(&duplicate).is_err());
+        let duplicate = text.replacen(
+            "\"max_artifacts\":1",
+            "\"max_artifacts\":1,\"max_artifacts\":1",
+            1,
+        );
+        assert_ne!(duplicate, text);
+        assert!(serde_json::from_str::<ReviewPlan>(&duplicate).is_err());
+    }
+    let original: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    for (field, value) in [
+        ("format", serde_json::json!("awb-fixed-review-graph-v1")),
+        ("worker_member", serde_json::json!("alice")),
+        ("extra_instruction", serde_json::json!("shell")),
+        ("members", serde_json::json!([])),
+    ] {
+        let mut invalid = original.clone();
+        invalid[field] = value;
+        assert!(serde_json::from_value::<ReviewPlan>(invalid).is_err());
+    }
+    let mut invalid = original.clone();
+    invalid["workers"].as_array_mut().unwrap().reverse();
+    assert!(serde_json::from_value::<ReviewPlan>(invalid).is_err());
+    let mut invalid = original.clone();
+    invalid["members"][0]["role"] = serde_json::json!("reviewer");
+    assert!(serde_json::from_value::<ReviewPlan>(invalid).is_err());
+    let mut invalid = original.clone();
+    invalid["worker_descriptor"]["version"] = serde_json::json!("v1");
+    assert!(serde_json::from_value::<ReviewPlan>(invalid).is_err());
+    let mut invalid = original;
+    invalid["reviewers"][0]["worker_job_id"] = serde_json::json!(30);
+    assert!(serde_json::from_value::<ReviewPlan>(invalid).is_err());
+
+    let mut d = fanout_draft();
+    d.workers[0].job_id = 0;
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    d.reviewers[0].job_id = 10;
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    d.reviewers[0].member_id = "ALICE".into();
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    d.reviewers[0].worker_job_id = 2;
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    d.reviewers[0].worker_job_id = 999;
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    d.workers.clear();
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    d.reviewers.clear();
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    for i in 0..=MAX_FANOUT_WORKERS {
+        d.workers.push(WorkerNode {
+            job_id: 100 + i as u32,
+            member_id: format!("worker-{i}"),
+        });
+    }
+    assert!(fanout_graph(d).is_err());
+    let mut d = fanout_draft();
+    for i in 0..=MAX_FANOUT_REVIEWERS {
+        d.reviewers.push(ReviewerNode {
+            job_id: 100 + i as u32,
+            member_id: format!("reviewer-{i}"),
+            worker_job_id: 10,
+        });
+    }
+    assert!(fanout_graph(d).is_err());
+    assert!(
+        serde_json::from_str::<FanoutGraphDraft>(r#"{"workers":[],"reviewers":[],"members":[]}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn fanout_separate_reader_approvals_cannot_swap_worker_or_expand_legacy_acl() {
+    let graph = fanout_graph(fanout_draft()).unwrap();
+    let mut c = fanout_cat(&graph);
+    let body = "identical synthetic body for different workers";
+    let a = complete_fanout_worker(&mut c, &graph, 10, 1, 1, body);
+    let a_receipt = a.completion().unwrap();
+    let b = complete_fanout_worker(&mut c, &graph, 20, 1, 2, body);
+    let b_receipt = b.completion().unwrap();
+    let key_a = ArtifactKey {
+        run_id: "run".into(),
+        job_id: 10,
+        attempt: 1,
+        name: "result.txt".into(),
+    };
+    let key_b = ArtifactKey {
+        run_id: "run".into(),
+        job_id: 20,
+        attempt: 1,
+        name: "result.txt".into(),
+    };
+    let reviewer_a = graph.task_scope(2, 1).unwrap();
+    let reviewer_b = graph.task_scope(30, 1).unwrap();
+    let reviewer_c = graph.task_scope(40, 1).unwrap();
+    let review = |s: &AttemptScope, key, pred: u32| {
+        graph_draft(s, Role::Reviewer, "fixture:review", vec![key], vec![pred])
+    };
+    assert!(matches!(
+        c.review_work_order(review(&reviewer_a, key_a.clone(), 10)),
+        Err(Error::Missing)
+    ));
+    assert!(matches!(
+        c.approve_handoff(
+            a_receipt,
+            "result.txt",
+            body.into(),
+            readers(&["bob", "charlie"])
+        ),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        c.approve_fanout_handoff(&graph, a_receipt, "result.txt", body.into(), 40),
+        Err(Error::Dependency)
+    ));
+    let reference_a = c
+        .approve_fanout_handoff(&graph, a_receipt, "result.txt", body.into(), 2)
+        .unwrap();
+    let approved_a = c
+        .review_work_order(review(&reviewer_a, key_a.clone(), 10))
+        .unwrap();
+    assert!(matches!(
+        c.review_work_order(review(&reviewer_b, key_a.clone(), 10)),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        c.approve_fanout_handoff(&graph, a_receipt, "result.txt", "different".into(), 30),
+        Err(Error::Artifact)
+    ));
+    assert!(matches!(
+        c.review_work_order(review(&reviewer_b, key_a.clone(), 10)),
+        Err(Error::Denied)
+    ));
+    let mut changed = fanout_draft();
+    changed
+        .reviewers
+        .iter_mut()
+        .find(|n| n.job_id == 40)
+        .unwrap()
+        .worker_job_id = 10;
+    let other_graph = fanout_graph(changed).unwrap();
+    assert!(matches!(
+        c.approve_fanout_handoff(&other_graph, a_receipt, "result.txt", body.into(), 40),
+        Err(Error::StaleReview)
+    ));
+
+    // Another catalog can create the same wire identity and even same events,
+    // but it cannot grant reader authority in this pinned catalog.
+    let mut foreign = fanout_cat(&graph);
+    let fake_a = complete_fanout_worker(&mut foreign, &graph, 10, 1, 1, body);
+    assert_eq!(
+        fake_a.completion().unwrap().identity(),
+        a_receipt.identity()
+    );
+    assert_eq!(
+        fake_a.completion().unwrap().event_sha256(),
+        a_receipt.event_sha256()
+    );
+    assert!(matches!(
+        c.approve_fanout_handoff(
+            &graph,
+            fake_a.completion().unwrap(),
+            "result.txt",
+            body.into(),
+            30
+        ),
+        Err(Error::StaleReview)
+    ));
+
+    let reference_b = c
+        .approve_fanout_handoff(&graph, b_receipt, "result.txt", body.into(), 40)
+        .unwrap();
+    assert_eq!(reference_a.sha256, reference_b.sha256);
+    assert_ne!(
+        reference_a.producer_dispatch_id,
+        reference_b.producer_dispatch_id
+    );
+    assert_eq!(
+        graph.validate_handoff_reference_for(40, &reference_a),
+        Err(Error::Artifact)
+    );
+    assert_eq!(
+        graph.validate_handoff_reference_for(2, &reference_b),
+        Err(Error::Artifact)
+    );
+    let approved_c = c
+        .review_work_order(review(&reviewer_c, key_b.clone(), 20))
+        .unwrap();
+    assert!(approved_c.wire().handoffs[0].reference == reference_b);
+    assert!(matches!(
+        c.review_work_order(review(&reviewer_c, key_a.clone(), 10)),
+        Err(Error::Denied)
+    ));
+
+    // Second explicit A→reviewer edge, same artifact record. First reviewed
+    // preview remains valid because an additive exact reader grant doesn't
+    // revoke or replace its immutable content.
+    let same_a = c
+        .approve_fanout_handoff(&graph, a_receipt, "result.txt", body.into(), 30)
+        .unwrap();
+    assert!(same_a == reference_a);
+    let same_again = c
+        .approve_fanout_handoff(&graph, a_receipt, "result.txt", body.into(), 30)
+        .unwrap();
+    assert!(same_again == reference_a);
+    let approved_b = c
+        .review_work_order(review(&reviewer_b, key_a.clone(), 10))
+        .unwrap();
+    assert!(approved_b.wire().handoffs[0].reference == reference_a);
+    assert!(approved_a.wire().handoffs[0].reference == reference_a);
+
+    let route = graph.reviewer_descriptor();
+    let spec = c
+        .approve_launch(
+            approved_a,
+            &reviewer_a,
+            (&route.id, &route.version, &route.profile),
+            &id(3),
+        )
+        .unwrap();
+    assert!(graph.validate_envelope(spec.envelope()).is_ok());
+    let (wire, gate) = c.start_synthetic(spec, &reviewer_a).unwrap();
+    assert!(c.revalidate_started(&gate, &wire).is_ok());
+    let mut swapped = wire.clone();
+    swapped.work.handoffs[0].reference = reference_b;
+    recompute_envelope(&mut swapped);
+    assert!(graph.validate_envelope(&swapped).is_err());
+    assert_eq!(c.revalidate_started(&gate, &swapped), Err(Error::Body));
+    let spec_b = c
+        .approve_launch(
+            approved_b,
+            &reviewer_b,
+            (&route.id, &route.version, &route.profile),
+            &id(4),
+        )
+        .unwrap();
+    assert!(graph.validate_envelope(spec_b.envelope()).is_ok());
+    let spec_c = c
+        .approve_launch(
+            approved_c,
+            &reviewer_c,
+            (&route.id, &route.version, &route.profile),
+            &id(5),
+        )
+        .unwrap();
+    assert!(graph.validate_envelope(spec_c.envelope()).is_ok());
+
+    // Reopening a graph in a fresh catalog does not reconstruct the grant.
+    let fresh = fanout_cat(&graph);
+    assert!(matches!(
+        fresh.review_work_order(review(&reviewer_a, key_a.clone(), 10)),
+        Err(Error::Missing)
+    ));
+    c.revoke_artifact(&key_a).unwrap();
+    assert!(matches!(
+        c.approve_fanout_handoff(&graph, a_receipt, "result.txt", body.into(), 30),
+        Err(Error::StaleReview)
+    ));
+    assert!(c.revalidate_started(&gate, &wire).is_err());
+}
+
+#[test]
+fn pinned_fanout_catalog_rejects_retroactive_graph_and_non_graph_orders() {
+    let graph = fanout_graph(fanout_draft()).unwrap();
+    let mut c = ReviewCatalog::new(EPOCH, "p", "g").unwrap();
+    c.register_connector(graph.worker_descriptor().clone())
+        .unwrap();
+    c.register_connector(graph.reviewer_descriptor().clone())
+        .unwrap();
+    let w = graph.task_scope(10, 1).unwrap();
+    let draft_for = |s: &AttemptScope, instruction: &str| {
+        graph_draft(s, Role::Worker, instruction, vec![], vec![])
+    };
+    let before_pin = c
+        .review_work_order(draft_for(&w, "fixture:artifact-success"))
+        .unwrap();
+    c.register_fanout_graph(&graph).unwrap();
+    assert_eq!(c.register_fanout_graph(&graph), Err(Error::Transition));
+    let route = graph.worker_descriptor();
+    assert!(matches!(
+        c.approve_launch(
+            before_pin,
+            &w,
+            (&route.id, &route.version, &route.profile),
+            &id(1)
+        ),
+        Err(Error::StaleReview)
+    ));
+    assert!(matches!(
+        c.register_source(
+            source(),
+            "unapproved private data".into(),
+            Sensitivity::ProjectPrivate,
+            readers(&["alice"])
+        ),
+        Err(Error::Denied)
+    ));
+    assert_eq!(
+        c.register_connector(connector("other", ConnectorMode::Fake)),
+        Err(Error::Connector)
+    );
+    assert!(matches!(
+        c.review_work_order(draft_for(&w, "arbitrary command")),
+        Err(Error::Input)
+    ));
+    let mut wrong = w.clone();
+    wrong.run_id = "other-run".into();
+    assert!(matches!(
+        c.review_work_order(draft_for(&wrong, "fixture:artifact-success")),
+        Err(Error::Scope)
+    ));
+    let mut wrong = w.clone();
+    wrong.member_id = "dave".into();
+    assert!(matches!(
+        c.review_work_order(draft_for(&wrong, "fixture:artifact-success")),
+        Err(Error::Scope)
+    ));
+    let review = c
+        .review_work_order(draft_for(&w, "fixture:artifact-success"))
+        .unwrap();
+    let bad_route = graph.reviewer_descriptor();
+    assert!(matches!(
+        c.approve_launch(
+            review,
+            &w,
+            (&bad_route.id, &bad_route.version, &bad_route.profile),
+            &id(1)
+        ),
+        Err(Error::Connector)
+    ));
+    // Wrong route failed before consuming attempt. A genuine later launch
+    // may consume it, and old receipts still cannot be re-approved afterward.
+    let done = complete_fanout_worker(&mut c, &graph, 10, 1, 1, "body");
+    let _next = complete_fanout_worker(&mut c, &graph, 10, 2, 2, "body");
+    assert!(matches!(
+        c.approve_fanout_handoff(
+            &graph,
+            done.completion().unwrap(),
+            "result.txt",
+            "body".into(),
+            2
+        ),
+        Err(Error::StaleAttempt)
+    ));
+    // A catalog with already consumed launches cannot be pinned later.
+    let mut no_plan = ReviewCatalog::new(EPOCH, "p", "g").unwrap();
+    no_plan
+        .register_connector(graph.worker_descriptor().clone())
+        .unwrap();
+    no_plan
+        .register_connector(graph.reviewer_descriptor().clone())
+        .unwrap();
+    // An ordinary legacy authority can consume an attempt, but the v2
+    // route itself can no longer be used without its graph pin.
+    no_plan
+        .register_connector(connector("legacy-fake", ConnectorMode::Fake))
+        .unwrap();
+    let prior = no_plan
+        .review_work_order(draft_for(&w, "fixture:artifact-success"))
+        .unwrap();
+    let _prior = no_plan
+        .approve_launch(prior, &w, ("legacy-fake", "v1", "synthetic"), &id(1))
+        .unwrap();
+    assert_eq!(
+        no_plan.register_fanout_graph(&graph),
+        Err(Error::Transition)
+    );
+}
+
+#[test]
+fn reserved_fanout_v2_route_cannot_authorize_without_graph_pin() {
+    let graph = fanout_graph(fanout_draft()).unwrap();
+    let mut unpinned = ReviewCatalog::new(EPOCH, "p", "g").unwrap();
+    unpinned
+        .register_connector(graph.worker_descriptor().clone())
+        .unwrap();
+    unpinned
+        .register_connector(graph.reviewer_descriptor().clone())
+        .unwrap();
+    let w = graph.task_scope(10, 1).unwrap();
+    let order = unpinned
+        .review_work_order(graph_draft(
+            &w,
+            Role::Worker,
+            "fixture:artifact-success",
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+    let route = graph.worker_descriptor();
+    assert!(matches!(
+        unpinned.approve_launch(
+            order,
+            &w,
+            (&route.id, &route.version, &route.profile),
+            &id(20)
+        ),
+        Err(Error::Denied)
+    ));
+    // The known-denied approval did not consume the attempt. The same
+    // correctly pinned graph may now produce a new genuine reviewed order.
+    unpinned.register_fanout_graph(&graph).unwrap();
+    let order = unpinned
+        .review_work_order(graph_draft(
+            &w,
+            Role::Worker,
+            "fixture:artifact-success",
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+    assert!(
+        unpinned
+            .approve_launch(
+                order,
+                &w,
+                (&route.id, &route.version, &route.profile),
+                &id(20)
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn sealed_fanout_launch_rejects_another_graph_with_the_same_current_slot() {
+    let graph_a = fanout_graph(fanout_draft()).unwrap();
+    let mut changed = fanout_draft();
+    // Only the unrelated reviewer edge changes; current worker job10 scope,
+    // role, route and task text can be identical in both valid graphs.
+    changed
+        .reviewers
+        .iter_mut()
+        .find(|n| n.job_id == 40)
+        .unwrap()
+        .worker_job_id = 10;
+    let graph_b = fanout_graph(changed).unwrap();
+    assert_ne!(graph_a.digest().unwrap(), graph_b.digest().unwrap());
+    let scope = graph_a.task_scope(10, 1).unwrap();
+    assert_eq!(scope, graph_b.task_scope(10, 1).unwrap());
+    let mut c = fanout_cat(&graph_a);
+    let order = c
+        .review_work_order(graph_draft(
+            &scope,
+            Role::Worker,
+            "fixture:artifact-success",
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+    assert!(graph_b.validate_order(order.wire()).is_ok());
+    let route = graph_a.worker_descriptor();
+    let spec = c
+        .approve_launch(
+            order,
+            &scope,
+            (&route.id, &route.version, &route.profile),
+            &id(21),
+        )
+        .unwrap();
+    assert!(graph_a.validate_envelope(spec.envelope()).is_ok());
+    assert!(graph_b.validate_envelope(spec.envelope()).is_err());
+    let digest_a = graph_a.digest().unwrap();
+    let digest_b = graph_b.digest().unwrap();
+    assert_eq!(spec.graph_sha256(), Some(digest_a.as_str()));
+    assert_eq!(
+        spec.envelope().graph_sha256.as_deref(),
+        Some(digest_a.as_str())
+    );
+    let mut c_b = fanout_cat(&graph_b);
+    let order_b = c_b
+        .review_work_order(graph_draft(
+            &scope,
+            Role::Worker,
+            "fixture:artifact-success",
+            vec![],
+            vec![],
+        ))
+        .unwrap();
+    let spec_b = c_b
+        .approve_launch(
+            order_b,
+            &scope,
+            (&route.id, &route.version, &route.profile),
+            &id(21),
+        )
+        .unwrap();
+    assert_eq!(spec_b.envelope().identity, spec.envelope().identity);
+    assert_eq!(spec_b.graph_sha256(), Some(digest_b.as_str()));
+    assert_ne!(
+        spec_b.envelope().launch_sha256,
+        spec.envelope().launch_sha256
+    );
+    let (wire, gate) = c.start_synthetic(spec, &scope).unwrap();
+    assert_eq!(gate.graph_sha256(), Some(digest_a.as_str()));
+    assert!(c.revalidate_started(&gate, &wire).is_ok());
+
+    // Untrusted data may recalculate a coherent v2 hash for another graph,
+    // but that never changes the sealed gate/catalog issued authority.
+    let mut forged = wire.clone();
+    forged.graph_sha256 = Some(digest_b);
+    recompute_envelope(&mut forged);
+    assert!(forged.validate().is_ok());
+    assert!(graph_b.validate_envelope(&forged).is_ok());
+    assert!(graph_a.validate_envelope(&forged).is_err());
+    assert_eq!(c.revalidate_started(&gate, &forged), Err(Error::Body));
+
+    // Missing or explicitly-null graph hash is not a valid v2 envelope.
+    forged.graph_sha256 = None;
+    recompute_envelope(&mut forged);
+    assert_eq!(forged.validate(), Err(Error::Body));
+    let mut raw = serde_json::to_value(&wire).unwrap();
+    raw["graph_sha256"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<WireEnvelope>(raw).is_err());
+}
+
+#[test]
+fn legacy_envelope_preserves_v1_wire_shape_and_launch_digest() {
+    let mut c = cat();
+    let scope = scope(1, "alice", AgentStep::Work, 1);
+    let spec = launch(
+        &mut c,
+        &scope,
+        Role::Worker,
+        "fake-a",
+        22,
+        vec![],
+        vec![],
+        vec![],
+    );
+    let wire = spec.envelope();
+    assert_eq!(spec.graph_sha256(), None);
+    assert_eq!(
+        wire.launch_sha256,
+        sha256(&serde_json::to_vec(&(&wire.identity, &wire.connector, &wire.work)).unwrap())
+    );
+    let value = serde_json::to_value(wire).unwrap();
+    assert!(value.get("graph_sha256").is_none());
+    let encoded = serde_json::to_vec(wire).unwrap();
+    let decoded = WireEnvelope::decode_bounded(&encoded).unwrap();
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), encoded);
+    let mut forged = wire.clone();
+    forged.graph_sha256 = Some(sha256(b"fake plan"));
+    recompute_envelope(&mut forged);
+    assert_eq!(forged.validate(), Err(Error::Body));
+    let (wire, gate) = c.start_synthetic(spec, &scope).unwrap();
+    assert_eq!(gate.graph_sha256(), None);
+    assert!(c.revalidate_started(&gate, &wire).is_ok());
+}
+
+#[test]
+fn fanout_configuration_requires_objects_not_serde_positional_arrays() {
+    for input in [
+        r#"[[[17,"worker-a"]],[[101,"reviewer-a",17]]]"#,
+        r#"{"workers":[[17,"worker-a"]],"reviewers":[{"job_id":101,"member_id":"reviewer-a","worker_job_id":17}]}"#,
+        r#"{"workers":[{"job_id":17,"member_id":"worker-a"}],"reviewers":[[101,"reviewer-a",17]]}"#,
+        r#"{"workers":[{"job_id":17,"job_id":19,"member_id":"worker-a"}],"reviewers":[{"job_id":101,"member_id":"reviewer-a","worker_job_id":17}]}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<FanoutGraphDraft>(input).is_err(),
+            "{input}"
+        );
+    }
+    assert!(serde_json::from_str::<FanoutGraphDraft>(
+        r#"{"workers":[{"job_id":17,"member_id":"worker-a"}],"reviewers":[{"job_id":101,"member_id":"reviewer-a","worker_job_id":17}]}"#
+    ).is_ok());
+
+    // The new persisted graph keeps the same named canonical layout, but
+    // positional top-level/nested arrays and descriptor/capability arrays
+    // are also rejected, including on the untagged Plan decoder.
+    let graph = fanout_graph(fanout_draft()).unwrap();
+    let value = serde_json::to_value(&graph).unwrap();
+    let positional: Vec<_> = [
+        "format",
+        "workspace_epoch",
+        "project_id",
+        "goal_id",
+        "run_id",
+        "members",
+        "workers",
+        "reviewers",
+        "worker_descriptor",
+        "reviewer_descriptor",
+        "fixture_sha256",
+    ]
+    .into_iter()
+    .map(|key| value[key].clone())
+    .collect();
+    assert!(serde_json::from_value::<FanoutReviewGraph>(serde_json::json!(positional)).is_err());
+    assert!(serde_json::from_value::<ReviewPlan>(serde_json::json!(positional)).is_err());
+    let mut bad = value.clone();
+    bad["workers"][0] = serde_json::json!([10, "alice"]);
+    assert!(serde_json::from_value::<ReviewPlan>(bad).is_err());
+    let mut bad = value.clone();
+    bad["members"][0] = serde_json::json!(["alice", "worker"]);
+    assert!(serde_json::from_value::<ReviewPlan>(bad).is_err());
+    let mut bad = value.clone();
+    let descriptor = &value["worker_descriptor"];
+    bad["worker_descriptor"] = serde_json::json!([
+        descriptor["id"],
+        descriptor["version"],
+        descriptor["profile"],
+        descriptor["capabilities"]
+    ]);
+    assert!(serde_json::from_value::<ReviewPlan>(bad).is_err());
+    let mut bad = value;
+    let caps = bad["worker_descriptor"]["capabilities"].clone();
+    bad["worker_descriptor"]["capabilities"] = serde_json::json!([
+        caps["mode"],
+        caps["structured_events"],
+        caps["supports_cancel"],
+        caps["allowed_channels"],
+        caps["max_sensitivity"],
+        caps["max_events"],
+        caps["max_output_bytes"],
+        caps["max_artifacts"],
+        caps["timeout_ms"]
+    ]);
+    assert!(serde_json::from_value::<ReviewPlan>(bad).is_err());
 }

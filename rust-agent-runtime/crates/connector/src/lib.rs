@@ -34,7 +34,8 @@ use dag::expected_artifact_text;
 pub use dag::{
     FixtureRoute, RESULT_ARTIFACT_NAME, REVIEW_FAIL_MARKER, ReviewReason, ReviewVerdict, Verdict,
     VerifiedArtifactOutput, artifact_worker_descriptor, expected_review_verdict,
-    reviewer_descriptor, validate_fixture_envelope,
+    multi_reviewer_descriptor, multi_worker_descriptor, reviewer_descriptor,
+    validate_fixture_envelope,
 };
 
 pub const MAX_STDOUT: usize = 128 * 1024;
@@ -209,6 +210,36 @@ impl SyntheticConnector {
     fn execute(&self, run: &mut ConnectorRun, cancel: &AtomicBool) -> Result<()> {
         let envelope = run.worker.envelope();
         let route = validate_fixture_envelope(envelope)?;
+        // The v2 shape is insufficient authority. Require the exact sealed
+        // graph-backed ledger token; the ledger separately checks graph kind,
+        // descriptor, node, predecessor and current owner epoch.
+        if matches!(
+            route,
+            FixtureRoute::MultiWorker | FixtureRoute::MultiReviewer
+        ) {
+            let sealed_graph = run
+                .worker
+                .graph_sha256()
+                .ok_or(ConnectorError::InvalidEnvelope)?;
+            if envelope.graph_sha256.as_deref() != Some(sealed_graph) {
+                return Err(ConnectorError::InvalidEnvelope);
+            }
+            // The trusted adapter executable's actual pinned bytes must match
+            // the same immutable reviewed plan that issued this worker.
+            // The host additionally verifies installation and workspace pins.
+            let sealed_fixture = run
+                .worker
+                .graph_fixture_sha256()
+                .ok_or(ConnectorError::InvalidEnvelope)?;
+            let configured_fixture: String = self
+                .fingerprint
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            if sealed_fixture != configured_fixture {
+                return Err(ConnectorError::InvalidFixture);
+            }
+        }
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(u64::from(
                 envelope.connector.capabilities.timeout_ms,
@@ -426,7 +457,7 @@ fn parse_events(
                 name,
                 bytes,
                 sha256,
-            } if route == FixtureRoute::ArtifactWorker => {
+            } if route.is_artifact_worker() => {
                 if declaration.is_some()
                     || name != RESULT_ARTIFACT_NAME
                     || text.trim().is_empty()
@@ -463,7 +494,7 @@ fn parse_events(
             text: Some(text).filter(|t| !t.trim().is_empty()),
             ..ValidatedOutput::default()
         }),
-        FixtureRoute::ArtifactWorker => {
+        FixtureRoute::ArtifactWorker | FixtureRoute::MultiWorker => {
             if text != expected_artifact_text(&worker.envelope().work.instruction) {
                 return Err(ConnectorError::Protocol);
             }
@@ -478,7 +509,7 @@ fn parse_events(
                 review: None,
             })
         }
-        FixtureRoute::Reviewer => {
+        FixtureRoute::Reviewer | FixtureRoute::MultiReviewer => {
             let verdict: ReviewVerdict =
                 serde_json::from_str(&text).map_err(|_| ConnectorError::Protocol)?;
             let expected = expected_review_verdict(worker.envelope())?;

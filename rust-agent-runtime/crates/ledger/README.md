@@ -79,10 +79,58 @@ persisted metadata into a usable handoff; owner must remain fail-closed.
 
 A new reviewer admission requires its completed producer in the current owner
 epoch. A previously retained in-memory catalog or sealed but unreserved
-reviewer spec cannot cross recovery, even in a trusted Rust embedding. Stored
+reviewer spec cannot authorize a new Reviewer of a prior-owner producer
+after recovery, even in a trusted Rust embedding. Stored
 historical edges compare their two recorded epochs rather than the current
 owner epoch; exact receipt replay returns only the old receipt, never a permit.
 Retained receipt validation is also global across graph edges: if producer
 Activate remains in the rolling tail, a later reviewer Reserve must remain
 and follow it even across different client sequences. An actually evicted
 producer prefix is allowed, not reconstructed.
+
+## Configurable synthetic fanout
+
+`ReviewPlan` is the strict union of the old fixed graph and a bounded fanout
+(1–4 root Workers, 1–8 Reviewers, each with exactly one configured Worker
+predecessor; Worker roots may have no Reviewers). It serializes the original
+fixed graph bytes/digest without an enum wrapper; the old fixed create/recover
+and typed status projection are preserved. The new `create_with_review_plan`
+/`recover_with_review_plan` use the exact expected plan before recovery CAS.
+The checked JSON status uses the same `plan` key for either kind; Rust callers
+can additionally use `review_plan`. Known synthetic v2 worker/reviewer routes
+are forbidden outside an enrolled Fanout plan. All job identity, role, route,
+required producer artifact declaration, and dependency predicates derive from
+the validated plan rather than hard-coded job numbers. A reviewer must match
+its own actual completed producer's declaration/identity/launch/events and
+current owner epoch on new admission; equal content hashes of another branch
+are not authorization. Distinct branches can progress independently subject
+to the same bounded capacities. Failed/Unknown producer branches block only
+their configured reviewers; Unknown retains capacity. A still-live old
+catalog cannot authorize a new Reviewer from a prior owner's Worker, and
+no authority is reconstructed on restart. Historical exact replay remains
+receipt-only. Retained receipt chronology also follows adjacent attempts of
+the same scoped task, even when clients differ; append-only run owner epochs
+are nondecreasing, not necessarily current. True oldest-prefix eviction
+remains valid.
+
+### Whole-graph source authority
+
+A synthetic v2 launch must carry the exact whole Fanout graph SHA256 sealed
+by the pinned ReviewCatalog, authenticated by its v2 launch digest. Before
+computing the durable reservation binding or even replay identity, the ledger
+compares the sealed source graph and admitted graph; it cannot add its own
+plan digest to authorize a matching local work/edge. Activation and begin
+revalidate the immutable graph seal and current catalog. The persisted v2
+edge contains `source_graph_sha256` from that actual seal, while v1 fixed
+bindings omit it to preserve exact legacy snapshot/receipt bytes. Unbound
+pre-fix unpublished fanout snapshots fail closed, not silently migrated.
+The trusted synthetic worker exposes the admitted plan's exact fixture SHA
+for the connector's pre-spawn pin comparison, not a caller-provided value.
+
+Planned readiness checks the exact route descriptor and enabled grant;
+`check_reservation_available_at(scope, generation)` additionally checks the
+intended grant generation before consuming reviewed approval. These are
+nonmutating preflights, not a permit. Actual reserve independently verifies
+generation and exact one-shot authority. Retained Reserve receipts also
+constitute the ordered suffix of appended run records across unrelated
+branches and client sequences, allowing only genuine oldest-prefix eviction.

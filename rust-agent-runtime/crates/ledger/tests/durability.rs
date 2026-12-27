@@ -557,9 +557,40 @@ fn receipt_rollover_never_reexecutes_old_identity() {
     assert_eq!(ledger.revision(), before);
     assert_eq!(ledger.runs().len(), 129);
     drop(ledger);
-    let recovered = Ledger::recover(&path, WORKSPACE).unwrap();
+    let mut recovered = Ledger::recover(&path, WORKSPACE).unwrap();
     assert_eq!(recovered.runs().len(), 129);
     assert_eq!(recovered.receipt(&req(1)).unwrap(), ReceiptStatus::Expired);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let bytes: Vec<u8> = conn
+        .query_row("SELECT payload FROM awb_run_snapshot WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    drop(conn);
+    let prior: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let separate = RequestKey::new("dddddddddddddddddddddddddddddddd", 1).unwrap();
+    recovered
+        .reserve(
+            separate.clone(),
+            prepare(&mut c, &scope("p", "g", 130, 1), 130),
+            1,
+        )
+        .unwrap();
+    drop(recovered);
+    let recovered = Ledger::recover(&path, WORKSPACE).unwrap();
+    assert_eq!(recovered.runs().len(), 130);
+    assert!(matches!(
+        recovered.receipt(&separate).unwrap(),
+        ReceiptStatus::Applied(_)
+    ));
+    drop(recovered);
+    // A full forged ring omits the newest independent reservation but retains
+    // earlier Reserve rows, making it an impossible append-order suffix.
+    rewrite_snapshot(&path, |v| v["receipts"] = prior["receipts"].clone());
+    assert_eq!(
+        Ledger::recover(&path, WORKSPACE).err(),
+        Some(LedgerError::CorruptStore)
+    );
 }
 
 #[test]

@@ -6,7 +6,7 @@
 use awb_agent_contract::{
     ArtifactRef, AttemptScope, ConnectorDescriptor, ConnectorMode, DispatchIdentity, EventGate,
     FailureReason, FixedReviewGraph, LaunchSpec, Outcome, ProcessObservation, ReviewCatalog,
-    RunReport, UnknownReason, WireEnvelope, sha256,
+    ReviewPlan, Role, RunReport, UnknownReason, WireEnvelope, sha256,
 };
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,13 @@ impl RouteKey {
             profile: c.profile.clone(),
         }
     }
+    fn requires_fanout(&self) -> bool {
+        self.version == "v2"
+            && matches!(
+                self.connector_id.as_str(),
+                "awb-synthetic-artifact-worker" | "awb-synthetic-reviewer"
+            )
+    }
     fn valid(&self) -> bool {
         id(&self.connector_id) && id(&self.version) && id(&self.profile)
     }
@@ -151,34 +158,37 @@ impl RouteGrant {
         self.route.valid() && hex(&self.descriptor_sha256, 64) && self.generation > 0
     }
 }
-/// Immutable, bounded fixed two-task graph. An admitted plan is metadata,
+/// Immutable, bounded review plan. An admitted plan is metadata,
 /// never a launch authorization; it pins the exact fixture and both routes.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredPlan {
-    graph: FixedReviewGraph,
+    graph: ReviewPlan,
     plan_sha256: String,
 }
 impl StoredPlan {
-    fn new(graph: FixedReviewGraph) -> Result<Self> {
+    fn new(graph: ReviewPlan) -> Result<Self> {
         graph.validate().map_err(|_| Error::Dependency)?;
         let plan_sha256 = graph.digest().map_err(|_| Error::Dependency)?;
         Ok(Self { graph, plan_sha256 })
     }
     fn descriptor(&self, job_id: u32) -> Result<&ConnectorDescriptor> {
-        match job_id {
-            1 => Ok(self.graph.worker_descriptor()),
-            2 => Ok(self.graph.reviewer_descriptor()),
-            _ => Err(Error::Dependency),
-        }
+        self.graph
+            .descriptor_for(job_id)
+            .map_err(|_| Error::Dependency)
+    }
+    fn role(&self, job_id: u32) -> Result<Role> {
+        self.graph.role_for(job_id).map_err(|_| Error::Dependency)
+    }
+    fn predecessor(&self, job_id: u32) -> Result<Option<u32>> {
+        self.graph
+            .predecessor(job_id)
+            .map_err(|_| Error::Dependency)
     }
     fn valid(&self, workspace: &str, grants: &[RouteGrant]) -> bool {
         if self.graph.validate().is_err()
             || !self.graph.digest().is_ok_and(|h| h == self.plan_sha256)
-            || !self
-                .graph
-                .task_scope(1, 1)
-                .is_ok_and(|s| s.workspace_epoch == workspace)
+            || self.graph.workspace_epoch() != workspace
         {
             return false;
         }
@@ -209,6 +219,10 @@ impl StoredPlan {
 struct GraphBinding {
     plan_sha256: String,
     predecessor: Option<ArtifactRef>,
+    // v2 catalog-issued whole-graph seal, never filled from ledger metadata.
+    // v1 fixed bindings omit this field to retain exact historical digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_graph_sha256: Option<String>,
 }
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -551,6 +565,39 @@ impl Snapshot {
                 && g.generation == b.grant_generation
         })
     }
+    fn expected_source_graph(&self) -> Option<&str> {
+        let plan = self.plan.as_ref()?;
+        matches!(&plan.graph, ReviewPlan::Fanout(_)).then_some(plan.plan_sha256.as_str())
+    }
+    fn require_source_graph(&self, actual: Option<&str>) -> Result<()> {
+        if actual != self.expected_source_graph() {
+            return Err(Error::Authorization);
+        }
+        Ok(())
+    }
+    fn planned_grant_available(
+        &self,
+        scope: &AttemptScope,
+        expected_generation: Option<u64>,
+    ) -> Result<()> {
+        if expected_generation == Some(0) {
+            return Err(Error::Authorization);
+        }
+        if let Some(plan) = &self.plan {
+            let descriptor = plan.descriptor(scope.job_id)?;
+            let route = RouteKey::from_connector(descriptor);
+            let digest = hash(descriptor)?;
+            if !self.grants.iter().any(|g| {
+                g.enabled
+                    && g.route == route
+                    && g.descriptor_sha256 == digest
+                    && expected_generation.is_none_or(|generation| g.generation == generation)
+            }) {
+                return Err(Error::Authorization);
+            }
+        }
+        Ok(())
+    }
     fn graph_scope(&self, scope: &AttemptScope) -> Result<()> {
         if let Some(plan) = &self.plan {
             if !plan
@@ -569,6 +616,7 @@ impl Snapshot {
         generation: u64,
         owner_epoch: Option<u64>,
     ) -> Result<Binding> {
+        self.require_source_graph(envelope.graph_sha256.as_deref())?;
         let mut binding = Binding::from_envelope(envelope, generation)?;
         if let Some(plan) = &self.plan {
             plan.graph
@@ -577,6 +625,7 @@ impl Snapshot {
             binding.graph = Some(GraphBinding {
                 plan_sha256: plan.plan_sha256.clone(),
                 predecessor: envelope.work.handoffs.first().map(|h| h.reference.clone()),
+                source_graph_sha256: envelope.graph_sha256.clone(),
             });
         }
         self.check_graph_binding(&binding, &self.runs, owner_epoch)?;
@@ -602,20 +651,28 @@ impl Snapshot {
         self.graph_scope(&scope)?;
         let descriptor = plan.descriptor(scope.job_id)?;
         if edge.plan_sha256 != plan.plan_sha256
+            || edge.source_graph_sha256.as_deref() != self.expected_source_graph()
             || binding.route != RouteKey::from_connector(descriptor)
             || binding.descriptor_sha256 != hash(descriptor)?
         {
             return Err(Error::Dependency);
         }
-        match (scope.job_id, &edge.predecessor) {
-            (1, None) => Ok(()),
-            (2, Some(reference)) => {
+        match (
+            plan.role(scope.job_id)?,
+            plan.predecessor(scope.job_id)?,
+            &edge.predecessor,
+        ) {
+            (Role::Worker, None, None) => Ok(()),
+            (Role::Reviewer, Some(worker_job), Some(reference)) => {
                 plan.graph
-                    .validate_handoff_reference(reference)
+                    .validate_handoff_reference_for(scope.job_id, reference)
                     .map_err(|_| Error::Dependency)?;
                 let identity = reference
                     .producer_identity()
                     .map_err(|_| Error::Dependency)?;
+                if identity.job_id != worker_job {
+                    return Err(Error::Dependency);
+                }
                 let run = earlier
                     .iter()
                     .find(|r| r.identity() == &identity)
@@ -641,24 +698,20 @@ impl Snapshot {
         }
     }
     fn valid_artifact_declaration(&self, run: &RunRecord) -> bool {
-        match (&self.plan, &run.artifact_declaration) {
-            (Some(plan), Some(declaration)) => {
-                run.identity().job_id == 1
-                    && run.phase
-                        == (Phase::Terminal {
-                            outcome: Terminal::Completed,
-                        })
-                    && declaration.valid(plan.graph.worker_descriptor())
+        let Some(plan) = &self.plan else {
+            return run.artifact_declaration.is_none();
+        };
+        let job = run.identity().job_id;
+        let completed_worker = plan.role(job) == Ok(Role::Worker)
+            && run.phase
+                == (Phase::Terminal {
+                    outcome: Terminal::Completed,
+                });
+        match &run.artifact_declaration {
+            Some(declaration) => {
+                completed_worker && plan.descriptor(job).is_ok_and(|d| declaration.valid(d))
             }
-            (Some(_), None) => {
-                run.identity().job_id != 1
-                    || run.phase
-                        != (Phase::Terminal {
-                            outcome: Terminal::Completed,
-                        })
-            }
-            (None, None) => true,
-            (None, Some(_)) => false,
+            None => !completed_worker,
         }
     }
     fn active(&self, project: Option<&str>) -> usize {
@@ -717,6 +770,14 @@ impl Snapshot {
                 return Err(Error::CorruptStore);
             }
         }
+        if self.grants.iter().any(|g| g.route.requires_fanout())
+            && !matches!(
+                self.plan.as_ref().map(|p| &p.graph),
+                Some(ReviewPlan::Fanout(_))
+            )
+        {
+            return Err(Error::CorruptStore);
+        }
         if self
             .plan
             .as_ref()
@@ -727,6 +788,7 @@ impl Snapshot {
         let mut ids = BTreeSet::new();
         let mut tasks: BTreeMap<TaskKey, (u32, bool, bool)> = BTreeMap::new();
         let mut projects = BTreeMap::<String, usize>::new();
+        let mut previous_owner_epoch = 0;
         for (index, r) in self.runs.iter().enumerate() {
             let d = r.identity();
             if self
@@ -734,6 +796,7 @@ impl Snapshot {
                 .is_err()
                 || !self.valid_artifact_declaration(r)
                 || !r.valid(&self.workspace, self.owner_epoch)
+                || r.owner_epoch < previous_owner_epoch
                 || !ids.insert(d.dispatch_id.clone())
                 || !self.grants.iter().any(|g| {
                     g.route == r.binding.route
@@ -743,6 +806,9 @@ impl Snapshot {
             {
                 return Err(Error::CorruptStore);
             }
+            // Run rows are appended on durable Reserve; prior owners cannot
+            // append after a newer owner. Historical epochs need not be current.
+            previous_owner_epoch = r.owner_epoch;
             let k = TaskKey::from_identity(d);
             let completed = r.phase
                 == (Phase::Terminal {
@@ -782,6 +848,7 @@ impl Snapshot {
         let mut dispatch_history = BTreeMap::<&str, u8>::new();
         let mut reserve_positions = BTreeMap::<&str, usize>::new();
         let mut activate_positions = BTreeMap::<&str, usize>::new();
+        let mut last_positions = BTreeMap::<&str, usize>::new();
         for (position, r) in self.receipts.iter().enumerate() {
             if !r.key.valid()
                 || !hex(&r.digest, 64)
@@ -820,6 +887,7 @@ impl Snapshot {
                 return Err(Error::CorruptStore);
             }
             *history |= action_bit;
+            last_positions.insert(dispatch, position);
             match r.action {
                 Action::Reserve => {
                     reserve_positions.insert(dispatch, position);
@@ -918,6 +986,40 @@ impl Snapshot {
         }) {
             return Err(Error::CorruptStore);
         }
+        // Reserve appends exactly one RunRecord under CAS. The retained
+        // Reserve receipts must therefore be a strictly ordered suffix of
+        // that append sequence, even across independent tasks/clients. Only
+        // an oldest prefix can be missing after real ring eviction.
+        let mut previous_reserve = None;
+        for run in &self.runs {
+            match reserve_positions.get(run.identity().dispatch_id.as_str()) {
+                Some(position) => {
+                    if previous_reserve.is_some_and(|previous| previous >= *position) {
+                        return Err(Error::CorruptStore);
+                    }
+                    previous_reserve = Some(*position);
+                }
+                None if previous_reserve.is_some() => return Err(Error::CorruptStore),
+                None => {}
+            }
+        }
+        // Each durable task's attempts append only after the preceding
+        // attempt is terminal. If an older attempt still has a retained
+        // lifecycle receipt, the next attempt's strictly later Reserve must
+        // also be retained. This respects genuine oldest-prefix eviction.
+        let mut previous_attempt = BTreeMap::<TaskKey, &str>::new();
+        for run in &self.runs {
+            let dispatch = run.identity().dispatch_id.as_str();
+            if let Some(previous) =
+                previous_attempt.insert(TaskKey::from_identity(run.identity()), dispatch)
+                && let Some(last) = last_positions.get(previous)
+                && reserve_positions
+                    .get(dispatch)
+                    .is_none_or(|reserve| reserve <= last)
+            {
+                return Err(Error::CorruptStore);
+            }
+        }
         // The retained receipt tail is globally ordered, not merely ordered
         // within each client or dispatch. If the predecessor's Activate is
         // retained, its reviewer's strictly later Reserve must also remain.
@@ -972,6 +1074,7 @@ pub struct Activation {
 pub struct SyntheticWorker {
     binding: Binding,
     epoch: u64,
+    graph_fixture_sha256: Option<String>,
     envelope: WireEnvelope,
     gate: EventGate,
     event_hash: Context,
@@ -984,6 +1087,16 @@ impl SyntheticWorker {
     /// It exists only in RAM and never changes after review.
     pub fn envelope(&self) -> &WireEnvelope {
         &self.envelope
+    }
+    /// The immutable plan binding carried by this non-clone worker token.
+    /// A plain digest or decoded envelope cannot create a worker.
+    pub fn graph_sha256(&self) -> Option<&str> {
+        self.binding.graph.as_ref().map(|g| g.plan_sha256.as_str())
+    }
+    /// Fixture pin from the actual immutable admitted plan, captured only
+    /// when this one-shot worker is emitted after the durable begin CAS.
+    pub fn graph_fixture_sha256(&self) -> Option<&str> {
+        self.graph_fixture_sha256.as_deref()
     }
     pub fn push_line(&mut self, line: &[u8]) -> Result<()> {
         self.gate.push_line(line).map_err(|_| Error::Protocol)?;
@@ -1008,8 +1121,12 @@ pub struct LedgerView<'a> {
     pub active_slots: usize,
     pub dispatch_commits: usize,
     pub runs: &'a [RunRecord],
-    #[serde(skip_serializing_if = "Option::is_none")]
+    // Keep old typed fixed-plan API while serializing the union under the
+    // exact existing `plan` key (no enum tag/wrapper for v1).
+    #[serde(skip)]
     pub plan: Option<&'a FixedReviewGraph>,
+    #[serde(rename = "plan", skip_serializing_if = "Option::is_none")]
+    pub review_plan: Option<&'a ReviewPlan>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan_sha256: Option<&'a str>,
 }
@@ -1036,6 +1153,15 @@ impl Ledger {
         grants: Vec<RouteGrant>,
         plan: FixedReviewGraph,
     ) -> Result<Self> {
+        Self::create_with_review_plan(path, workspace, limits, grants, ReviewPlan::Fixed(plan))
+    }
+    pub fn create_with_review_plan(
+        path: &Path,
+        workspace: &str,
+        limits: Limits,
+        grants: Vec<RouteGrant>,
+        plan: ReviewPlan,
+    ) -> Result<Self> {
         Self::create_inner(
             path,
             workspace,
@@ -1057,6 +1183,11 @@ impl Ledger {
             || grants.iter().any(|g| !g.valid() || !g.enabled)
         {
             return Err(Error::Invalid);
+        }
+        if grants.iter().any(|g| g.route.requires_fanout())
+            && !matches!(plan.as_ref().map(|p| &p.graph), Some(ReviewPlan::Fanout(_)))
+        {
+            return Err(Error::Authorization);
         }
         let s = Snapshot {
             workspace: workspace.into(),
@@ -1091,6 +1222,14 @@ impl Ledger {
         workspace: &str,
         expected_plan: Option<&FixedReviewGraph>,
     ) -> Result<Self> {
+        let expected = expected_plan.cloned().map(ReviewPlan::Fixed);
+        Self::recover_with_review_plan(path, workspace, expected.as_ref())
+    }
+    pub fn recover_with_review_plan(
+        path: &Path,
+        workspace: &str,
+        expected_plan: Option<&ReviewPlan>,
+    ) -> Result<Self> {
         let mut store = Store::open(path)?;
         let (revision, s) = store.load()?;
         if s.workspace != workspace {
@@ -1120,7 +1259,11 @@ impl Ledger {
             active_slots: self.active_slots(None),
             dispatch_commits: self.dispatch_commits(),
             runs: &self.s.runs,
-            plan: self.s.plan.as_ref().map(|p| &p.graph),
+            plan: self.s.plan.as_ref().and_then(|p| match &p.graph {
+                ReviewPlan::Fixed(graph) => Some(graph),
+                ReviewPlan::Fanout(_) => None,
+            }),
+            review_plan: self.s.plan.as_ref().map(|p| &p.graph),
             plan_sha256: self.s.plan.as_ref().map(|p| p.plan_sha256.as_str()),
         })
     }
@@ -1239,9 +1382,24 @@ impl Ledger {
     /// request identity, bound launch, and the durable snapshot CAS.
     pub fn check_reservation_available(&self, scope: &AttemptScope) -> Result<()> {
         self.current()?;
-        self.reservation_scope_available(scope)
+        self.reservation_scope_available(scope, None)
     }
-    fn reservation_scope_available(&self, scope: &AttemptScope) -> Result<()> {
+    /// Planned route availability at the exact generation the serial owner
+    /// intends to use. The actual reserve still checks its one-shot spec and
+    /// grant independently. Unplanned v1 has no route implied by scope.
+    pub fn check_reservation_available_at(
+        &self,
+        scope: &AttemptScope,
+        generation: u64,
+    ) -> Result<()> {
+        self.current()?;
+        self.reservation_scope_available(scope, Some(generation))
+    }
+    fn reservation_scope_available(
+        &self,
+        scope: &AttemptScope,
+        expected_generation: Option<u64>,
+    ) -> Result<()> {
         if scope.validate().is_err() || scope.workspace_epoch != self.s.workspace {
             return Err(Error::Scope);
         }
@@ -1261,10 +1419,11 @@ impl Ledger {
         }) {
             return Err(Error::DuplicateAttempt);
         }
-        if self.s.plan.is_some()
-            && scope.job_id == 2
+        self.s.planned_grant_available(scope, expected_generation)?;
+        if let Some(plan) = &self.s.plan
+            && let Some(worker_job) = plan.predecessor(scope.job_id)?
             && !self.s.runs.iter().any(|r| {
-                r.identity().job_id == 1
+                r.identity().job_id == worker_job
                     && r.owner_epoch == self.s.owner_epoch
                     && r.phase
                         == (Phase::Terminal {
@@ -1287,8 +1446,14 @@ impl Ledger {
         spec: LaunchSpec,
         generation: u64,
     ) -> Result<Reservation> {
-        // Validate the exact content binding first so a historic request may
-        // return its durable receipt without resurrecting handoff authority.
+        // Authority must come from the catalog-issued sealed whole graph,
+        // not from reconstructing a plan hash around a locally matching slice.
+        // Check before deriving even the receipt/replay identity. Historic
+        // exact replay uses that same authentic identity and yields no permit.
+        self.s.require_source_graph(spec.graph_sha256())?;
+        if spec.graph_sha256() != spec.envelope().graph_sha256.as_deref() {
+            return Err(Error::Authorization);
+        }
         let binding = self.s.bind_envelope(spec.envelope(), generation, None)?;
         let digest = hash(&binding)?;
         if let Some(receipt) = self.replay(&key, Action::Reserve, &digest)? {
@@ -1306,7 +1471,7 @@ impl Ledger {
         if !self.s.grant_live(&binding) {
             return Err(Error::Authorization);
         }
-        self.reservation_scope_available(&d.scope())?;
+        self.reservation_scope_available(&d.scope(), Some(generation))?;
         if self
             .s
             .runs
@@ -1370,10 +1535,12 @@ impl Ledger {
             return Err(Error::Authorization);
         }
         let spec = prepared.spec.take().ok_or(Error::InvalidTransition)?;
+        self.s.require_source_graph(spec.graph_sha256())?;
         // Contract-only synthetic activation validates live catalog; no program runs.
         let (envelope, gate) = catalog
             .start_synthetic(spec, &b.identity.scope())
             .map_err(|_| Error::Authorization)?;
+        self.s.require_source_graph(gate.graph_sha256())?;
         if self
             .s
             .bind_envelope(&envelope, b.grant_generation, Some(self.s.owner_epoch))?
@@ -1419,6 +1586,7 @@ impl Ledger {
         {
             return Err(Error::StaleWorker);
         }
+        self.s.require_source_graph(permit.gate.graph_sha256())?;
         if !self.s.grant_live(b)
             || self.s.bind_envelope(
                 &permit.envelope,
@@ -1439,6 +1607,11 @@ impl Ledger {
         Ok(SyntheticWorker {
             binding: permit.binding,
             epoch: permit.epoch,
+            graph_fixture_sha256: self
+                .s
+                .plan
+                .as_ref()
+                .map(|p| p.graph.fixture_sha256().to_owned()),
             envelope: permit.envelope,
             gate: permit.gate,
             event_hash: Context::new(&SHA256),
@@ -1578,10 +1751,15 @@ impl Ledger {
         // digest, not merely an Outcome::Completed claim.
         let exact_completion = report.completion().filter(|proof| {
             proof.identity() == &b.identity
+                && proof.graph_sha256() == self.s.expected_source_graph()
                 && proof.launch_sha256() == b.launch_sha256
                 && proof.event_sha256() == digest
         });
-        let planned_producer = self.s.plan.as_ref().filter(|_| b.identity.job_id == 1);
+        let planned_producer = self
+            .s
+            .plan
+            .as_ref()
+            .filter(|plan| plan.role(b.identity.job_id) == Ok(Role::Worker));
         let declaration = planned_producer.and_then(|plan| {
             let (bytes, sha256) = exact_completion?.artifact_declaration("result.txt")?;
             let d = ArtifactDeclaration {
@@ -1589,7 +1767,9 @@ impl Ledger {
                 bytes,
                 sha256: sha256.into(),
             };
-            d.valid(plan.graph.worker_descriptor()).then_some(d)
+            plan.descriptor(b.identity.job_id)
+                .is_ok_and(|descriptor| d.valid(descriptor))
+                .then_some(d)
         });
         let valid_completion =
             exact_completion.is_some() && (planned_producer.is_none() || declaration.is_some());
