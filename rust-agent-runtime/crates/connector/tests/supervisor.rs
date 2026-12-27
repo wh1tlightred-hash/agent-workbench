@@ -153,6 +153,9 @@ fn descriptor_or_pre_cancel_does_not_start_process() {
         let (mut ledger, worker, _catalog) = admission(&tmp, "fixture:ok", d);
         let run = connector.run(worker, &AtomicBool::new(!wrong_route));
         assert!(!run.process_spawned());
+        assert!(!run.root_exit_observed());
+        assert!(!run.cleanup_root_reaped());
+        assert_eq!(run.cleanup_group_signal(), None);
         assert_eq!(
             run.error(),
             Some(if wrong_route {
@@ -179,6 +182,8 @@ fn unsupported_platform_is_fail_closed() {
     let run = connector.run(worker, &AtomicBool::new(false));
     assert_eq!(run.error(), Some(ConnectorError::Unsupported));
     assert!(!run.process_spawned());
+    assert!(!run.cleanup_root_reaped());
+    assert_eq!(run.cleanup_group_signal(), None);
     let settled = run.settle(&mut ledger).unwrap();
     assert_eq!(
         settled.settlement.phase,
@@ -200,10 +205,14 @@ fn actual_child_completes_exact_ledger_attempt_only_after_settlement() {
     assert_eq!(run.error(), None);
     assert!(run.process_spawned());
     assert!(run.root_exit_observed());
+    assert!(run.cleanup_root_reaped());
+    assert!(run.cleanup_group_signal().is_some());
     assert_eq!(ledger.runs()[0].phase(), Phase::Running);
     let settled = run.settle(&mut ledger).unwrap();
     assert!(settled.process_spawned());
     assert!(settled.root_exit_observed());
+    assert!(settled.cleanup_root_reaped());
+    assert!(settled.cleanup_group_signal().is_some());
     assert_eq!(settled.text(), Some(FIXTURE_MARKER));
     assert_eq!(
         settled.settlement.phase,
@@ -346,6 +355,9 @@ fn timeout_and_live_cancel_keep_uncertain_attempt_no_retry() {
     assert!(now.elapsed() < Duration::from_secs(6));
     assert!(run.process_spawned());
     assert_eq!(run.error(), Some(ConnectorError::TimedOut));
+    assert!(!run.root_exit_observed());
+    assert!(run.cleanup_root_reaped());
+    assert!(run.cleanup_group_signal().is_some());
     let settled = run.settle(&mut ledger).unwrap();
     assert_eq!(
         settled.settlement.phase,
@@ -370,6 +382,9 @@ fn timeout_and_live_cancel_keep_uncertain_attempt_no_retry() {
     });
     assert!(run.process_spawned());
     assert_eq!(run.error(), Some(ConnectorError::Cancelled));
+    assert!(!run.root_exit_observed());
+    assert!(run.cleanup_root_reaped());
+    assert!(run.cleanup_group_signal().is_some());
     let settled = run.settle(&mut ledger).unwrap();
     assert_eq!(
         settled.settlement.phase,

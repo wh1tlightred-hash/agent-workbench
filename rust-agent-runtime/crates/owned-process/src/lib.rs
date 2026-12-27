@@ -4,7 +4,8 @@
 //! the private working directory. This module is not an OS sandbox.
 //!
 //! Linux uses a new process group. Root exit observation does not reap:
-//! retain the owned PID until group termination has been issued. No external
+//! retain the owned PID until the group signal request is accepted or the group
+//! is reported absent and the root is reaped. No external
 //! reaper, detached/hostile descendants, remote effect or host-crash cleanup
 //! guarantee. Windows fails closed until the separate Job List + exact
 //! handle-inheritance prototype is integrated and tested with pipes.
@@ -29,12 +30,31 @@ impl ProcessExit {
         self.signal
     }
 }
+/// Result of the local group signal request. Neither variant proves all
+/// descendants stopped or any external/provider effect was undone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupSignalOutcome {
+    /// kill(-pgid, SIGKILL) returned success, not proof of delivery to
+    /// every process or that the group is now empty.
+    SignalRequestAccepted,
+    /// kill returned ESRCH; no matching process group was reported by the
+    /// kernel at that instant. This is not a successful signal.
+    GroupAbsent,
+}
+impl GroupSignalOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SignalRequestAccepted => "signal_request_accepted",
+            Self::GroupAbsent => "group_absent",
+        }
+    }
+}
 #[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalStop {
-    /// Direct child has been reaped after SIGKILL was sent to the private
-    /// process group. Do not interpret as completion of external effects.
-    RootReapedGroupSignaled,
+    /// Direct child was actually reaped, after the documented group signal
+    /// outcome. Do not interpret as descendant drain or completion of effects.
+    RootReaped { group: GroupSignalOutcome },
     /// No clean termination assertion; keep owning the child and retry or
     /// surface unknown process outcome.
     TimedOut,
@@ -51,10 +71,40 @@ mod linux {
         thread,
         time::{Duration, Instant},
     };
+    /// Pure mapping from OS result; never probe or signal an unrelated PID.
+    fn classify_group_signal(result: io::Result<()>) -> io::Result<GroupSignalOutcome> {
+        match result {
+            Ok(()) => Ok(GroupSignalOutcome::SignalRequestAccepted),
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(GroupSignalOutcome::GroupAbsent),
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn group_absence_is_not_signal_success_and_other_errors_fail_closed() {
+        assert_eq!(
+            classify_group_signal(Ok(())).unwrap(),
+            GroupSignalOutcome::SignalRequestAccepted
+        );
+        assert_eq!(
+            classify_group_signal(Err(io::Error::from_raw_os_error(libc::ESRCH))).unwrap(),
+            GroupSignalOutcome::GroupAbsent
+        );
+        assert_ne!(
+            GroupSignalOutcome::SignalRequestAccepted,
+            GroupSignalOutcome::GroupAbsent
+        );
+        assert_eq!(
+            classify_group_signal(Err(io::Error::from_raw_os_error(libc::EPERM)))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
     pub struct OwnedProcess {
         child: Option<Child>,
         pgid: libc::pid_t,
-        group_signaled: bool,
+        group_signal: Option<GroupSignalOutcome>,
         exit: Option<ProcessExit>,
     }
     impl OwnedProcess {
@@ -107,7 +157,7 @@ mod linux {
             Ok(Self {
                 child: Some(child),
                 pgid,
-                group_signaled: false,
+                group_signal: None,
                 exit: None,
             })
         }
@@ -172,22 +222,29 @@ mod linux {
         }
         pub fn stop_for(&mut self, grace: Duration) -> io::Result<LocalStop> {
             if self.child.is_none() {
-                return Ok(LocalStop::RootReapedGroupSignaled);
+                return self
+                    .group_signal
+                    .map(|group| LocalStop::RootReaped { group })
+                    .ok_or_else(|| {
+                        io::Error::other("reaped child has no group signal observation")
+                    });
             }
-            if !self.group_signaled {
+            if self.group_signal.is_none() {
                 // Detect unexpected reaping before using numeric group ID.
                 // External concurrent reaping is outside this contract.
                 self.try_wait()?;
                 // SAFETY: positive pgid derived from the exclusive retained
                 // child; a negative pid signals its process group only.
-                if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } != 0 {
-                    let error = io::Error::last_os_error();
-                    if error.raw_os_error() != Some(libc::ESRCH) {
-                        return Err(error);
-                    }
-                }
-                self.group_signaled = true;
+                let signal = if unsafe { libc::kill(-self.pgid, libc::SIGKILL) } == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                };
+                self.group_signal = Some(classify_group_signal(signal)?);
             }
+            let group = self
+                .group_signal
+                .ok_or_else(|| io::Error::other("missing group signal observation"))?;
             let started = Instant::now();
             loop {
                 let Some(child) = self.child.as_mut() else {
@@ -199,7 +256,7 @@ mod linux {
                         signal: exit.signal(),
                     });
                     self.child.take(); // no further use of numeric PGID
-                    return Ok(LocalStop::RootReapedGroupSignaled);
+                    return Ok(LocalStop::RootReaped { group });
                 }
                 let remaining = grace.saturating_sub(started.elapsed());
                 if remaining.is_zero() {

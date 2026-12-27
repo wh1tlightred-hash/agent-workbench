@@ -9,7 +9,10 @@ network action, external tool execution, or publishing are implemented.
 ## Verified boundary
 
 The Linux host owns the synthetic workspace and SQLite connection underneath a
-per-database OS host lock. A trusted in-memory catalog creates a reviewed,
+per-database OS host lock. Reopen also requires current-effective-user ownership,
+0700 private workspace/work/artifact directories and 0600 marker, database and
+existing SQLite/host-lock companions; widened or foreign-owned paths are
+rejected before database recovery. A trusted in-memory catalog creates a reviewed,
 immutable fixed-scope work order; the caller explicitly returns its exact
 approval hash and two fresh consecutive request keys. Reservation, launch
 intent and running state are durable before the fixed sibling process receives
@@ -65,11 +68,19 @@ operator using the same OS account, not an authentication protocol or remote API
    resend failed commands. Check the durable receipts/status before proceeding.
 3. Inspect `{"op":"status"}`, or
    `{"op":"receipt","client_id":"11111111111111111111111111111111","request_seq":2}`.
-   The actual completed synthetic process returns an artifact receipt including
+   A checked status field `running_state_committed` means the pre-spawn durable
+intent, not evidence of a spawned OS process. The execution reply separately
+reports `process_spawned`, natural `root_exit_observed`, `cleanup_root_reaped`
+and `cleanup_group_signal` (signal request accepted or group absent); these do
+not establish termination of every descendant or external effects. The actual
+completed synthetic process returns an artifact receipt including
    relative name and content/file hashes after file and directory sync; inspect only that local result. A
    repeat of the exact in-session approval and keys reports receipts without
    spawning only if both exact correlated receipts are applied; a rejected or partial dispatch instead reports reconciliation required with the observed receipts, and does not launch. A fresh review is required after restart. A terminal failed run
-   may be explicitly reviewed at a greater attempt number. Unknown attempts
+   may be explicitly reviewed at a greater attempt number. A completed job cannot be re-executed under another
+attempt number; a different intentional task needs a new job ID. A known
+capacity/admission refusal is checked before consuming the one-shot approval;
+no request receipt or state mutation is implied. Unknown attempts
    retain capacity and cannot be silently retried.
 4. End ownership with `{"op":"exit"}`.
 

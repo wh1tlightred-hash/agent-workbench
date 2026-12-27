@@ -1,5 +1,5 @@
 #![cfg(target_os = "linux")]
-use awb_owned_process::{LocalStop, OwnedProcess};
+use awb_owned_process::{GroupSignalOutcome, LocalStop, OwnedProcess};
 use std::{
     fs,
     io::{self, Read, Write},
@@ -128,11 +128,15 @@ fn exercise(early: bool) {
     }
     assert_eq!(
         tree.terminate_and_wait().unwrap(),
-        LocalStop::RootReapedGroupSignaled
+        LocalStop::RootReaped {
+            group: GroupSignalOutcome::SignalRequestAccepted
+        }
     );
     assert_eq!(
         tree.terminate_and_wait().unwrap(),
-        LocalStop::RootReapedGroupSignaled
+        LocalStop::RootReaped {
+            group: GroupSignalOutcome::SignalRequestAccepted
+        }
     );
     assert!(tree.try_wait().unwrap().is_some());
     if early {
@@ -161,13 +165,17 @@ fn independent_cooperative_groups_remain_independent() {
     poll(|| (count(&pa) > 1 && count(&pb) > 1).then_some(()));
     assert_eq!(
         first.terminate_and_wait().unwrap(),
-        LocalStop::RootReapedGroupSignaled
+        LocalStop::RootReaped {
+            group: GroupSignalOutcome::SignalRequestAccepted
+        }
     );
     let previous = count(&pb);
     poll(|| (count(&pb) > previous + 1).then_some(()));
     assert!(second.try_wait().unwrap().is_none());
     assert_eq!(
         second.terminate_and_wait().unwrap(),
-        LocalStop::RootReapedGroupSignaled
+        LocalStop::RootReaped {
+            group: GroupSignalOutcome::SignalRequestAccepted
+        }
     );
 }

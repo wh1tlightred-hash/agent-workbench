@@ -22,12 +22,19 @@ launch-committed/running/stopping rows Unknown. Unknown retains capacity
 until a trusted explicit old-process-absent confirmation and abandonment.
 No implicit relaunch, retries, or external exactly-once claim. A new attempt
 requires fresh catalog approval, increased job attempt, distinct dispatch
-ID, current grant and free slots. Stops after activation retain capacity;
+ID, current grant and free slots. A completed task is immutable: intentional
+new work requires a new job identity, not a retry. Preflight checks task/capacity
+without consuming a one-shot catalog approval; reserve rechecks before CAS.
+`running_state_committed` records the pre-spawn Running commitment ONLY;
+legacy `running_observed` rows read compatibly but do not prove child creation
+or exit. Stops after activation retain capacity;
 late stale worker tokens cannot publish. Request high-water marks (256)
 are permanent; recent detailed receipts (256) rotate, old IDs are rejected;
 run rows (512) are retained, never silently evicted. Explicit exhaustion
 instead of forgetting. Receipt phase is at commit; current run phase is
-available separately. Only latest committed state is returned by recovery.
+available separately. Receipt validation requires unique lifecycle actions in
+causal order for each dispatch, preserving a valid retained rollover tail.
+Only latest committed state is returned by recovery.
 
 The surrounding runtime must hold OS exclusive HostOwnership before recovery, manage the bundled synthetic child lifetime/termination, and serialize activation and revocation. Production additionally needs
 durable artifact references, scheduler/UI connection, and actual DSH adapter.

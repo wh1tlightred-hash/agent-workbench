@@ -79,20 +79,56 @@ fn plain(path: &Path, dir: bool) -> Result<(), WorkspaceError> {
     }
     Ok(())
 }
-fn create_private_dir(path: &Path) -> Result<(), WorkspaceError> {
-    let mut b = fs::DirBuilder::new();
-    #[cfg(unix)]
+// Private synthetic workspace data must remain owned by the current effective
+// user and inaccessible to group/other. This is an additional open-time
+// defense, not a filesystem sandbox or guarantee against a hostile same UID.
+fn private_owned(path: &Path, dir: bool) -> Result<(), WorkspaceError> {
+    plain(path, dir)?;
+    #[cfg(target_os = "linux")]
     {
-        use std::os::unix::fs::DirBuilderExt;
-        b.mode(0o700);
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).map_err(|_| WorkspaceError::InvalidPath)?;
+        // SAFETY: geteuid has no arguments or memory accesses and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let mode = if dir { 0o700 } else { 0o600 };
+        if meta.uid() != uid || meta.mode() & 0o7777 != mode {
+            return Err(WorkspaceError::InvalidPath);
+        }
     }
+    Ok(())
+}
+fn private_ledger_paths(root: &Path, require_db: bool) -> Result<(), WorkspaceError> {
+    let db = root.join(LEDGER);
+    if require_db {
+        private_owned(&db, false)?;
+    }
+    for suffix in [".awb-host.lock", "-wal", "-shm", "-journal"] {
+        let path = root.join(format!("{LEDGER}{suffix}"));
+        match fs::symlink_metadata(&path) {
+            Ok(_) => private_owned(&path, false)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(WorkspaceError::InvalidPath),
+        }
+    }
+    Ok(())
+}
+fn create_private_dir(path: &Path) -> Result<(), WorkspaceError> {
+    let b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    let b = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut b = b;
+        b.mode(0o700);
+        b
+    };
     b.create(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AlreadyExists {
             WorkspaceError::AlreadyExists
         } else {
             WorkspaceError::Storage
         }
-    })
+    })?;
+    private_owned(path, true)
 }
 pub(crate) fn fixed_fixture() -> Result<(PathBuf, [u8; 32]), WorkspaceError> {
     let exe = std::env::current_exe()
@@ -152,13 +188,13 @@ pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
         connector_sha256: connector_hash()?,
     };
     create_private_dir(root)?;
-    plain(root, true)?;
     let root = root
         .canonicalize()
         .map_err(|_| WorkspaceError::InvalidPath)?;
     create_private_dir(&root.join(WORKDIR))?;
     create_private_dir(&root.join(ARTIFACTS))?;
     let lock = HostOwnership::acquire(root.join(LEDGER)).map_err(|_| WorkspaceError::Ownership)?;
+    private_ledger_paths(&root, false)?;
     let grant =
         RouteGrant::synthetic(&descriptor(), 1).map_err(|_| WorkspaceError::InvalidMarker)?;
     let ledger = Ledger::create(
@@ -171,7 +207,9 @@ pub fn initialize(root: &Path) -> Result<Marker, WorkspaceError> {
         vec![grant],
     )
     .map_err(|_| WorkspaceError::Storage)?;
+    private_ledger_paths(&root, true)?;
     write_marker(&root, &marker)?;
+    private_owned(&root.join(MARKER), false)?;
     drop(ledger);
     drop(lock);
     Ok(marker)
@@ -189,12 +227,12 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     if !cfg!(target_os = "linux") {
         return Err(WorkspaceError::UnsupportedPlatform);
     }
-    plain(root, true)?;
+    private_owned(root, true)?;
     let root = root
         .canonicalize()
         .map_err(|_| WorkspaceError::InvalidPath)?;
     let marker_path = root.join(MARKER);
-    plain(&marker_path, false)?;
+    private_owned(&marker_path, false)?;
     let mut bytes = Vec::new();
     File::open(marker_path)
         .map_err(|_| WorkspaceError::InvalidMarker)?
@@ -219,8 +257,8 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     }
     let workdir = root.join(WORKDIR);
     let artifacts = root.join(ARTIFACTS);
-    plain(&workdir, true)?;
-    plain(&artifacts, true)?;
+    private_owned(&workdir, true)?;
+    private_owned(&artifacts, true)?;
     if workdir
         .read_dir()
         .map_err(|_| WorkspaceError::InvalidPath)?
@@ -229,9 +267,12 @@ pub(crate) fn reopen(root: &Path) -> Result<OpenWorkspace, WorkspaceError> {
     {
         return Err(WorkspaceError::InvalidPath);
     }
-    plain(&root.join(LEDGER), false)?;
+    private_ledger_paths(&root, true)?;
     let ownership =
         HostOwnership::acquire(root.join(LEDGER)).map_err(|_| WorkspaceError::Ownership)?;
+    // Reject a widened lock/sidecar before opening/recovery. The cooperating
+    // owner lock also prevents another live host from changing the ledger.
+    private_ledger_paths(&root, true)?;
     let ledger = Ledger::recover(ownership.db_path(), &marker.workspace_id)
         .map_err(|_| WorkspaceError::Storage)?;
     Ok(OpenWorkspace {

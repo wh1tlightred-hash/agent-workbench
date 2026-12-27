@@ -4,8 +4,9 @@
 //! not precisely-once external effects.
 #![forbid(unsafe_code)]
 use awb_agent_contract::{
-    ConnectorDescriptor, ConnectorMode, DispatchIdentity, EventGate, FailureReason, LaunchSpec,
-    Outcome, ProcessObservation, ReviewCatalog, RunReport, UnknownReason, WireEnvelope, sha256,
+    AttemptScope, ConnectorDescriptor, ConnectorMode, DispatchIdentity, EventGate, FailureReason,
+    LaunchSpec, Outcome, ProcessObservation, ReviewCatalog, RunReport, UnknownReason, WireEnvelope,
+    sha256,
 };
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -196,11 +197,14 @@ struct TaskKey {
 }
 impl TaskKey {
     fn from_identity(d: &DispatchIdentity) -> Self {
+        Self::from_scope(&d.scope())
+    }
+    fn from_scope(s: &AttemptScope) -> Self {
         Self {
-            project: d.project_id.clone(),
-            goal: d.goal_id.clone(),
-            run: d.run_id.clone(),
-            job: d.job_id,
+            project: s.project_id.clone(),
+            goal: s.goal_id.clone(),
+            run: s.run_id.clone(),
+            job: s.job_id,
         }
     }
 }
@@ -235,7 +239,10 @@ pub struct RunRecord {
     owner_epoch: u64,
     phase: Phase,
     launch_committed: bool,
-    running_observed: bool,
+    // Legacy alpha.6 name implied a spawn observation, but only a pre-spawn
+    // ledger state transition was committed. Accept old serialized rows.
+    #[serde(alias = "running_observed")]
+    running_state_committed: bool,
     event_sha256: Option<String>,
 }
 impl fmt::Debug for RunRecord {
@@ -258,14 +265,16 @@ impl RunRecord {
     pub fn launch_committed(&self) -> bool {
         self.launch_committed
     }
-    pub fn running_observed(&self) -> bool {
-        self.running_observed
+    /// The pre-spawn Running state was durably committed; NOT evidence of
+    /// child creation, natural exit, or any external effect.
+    pub fn running_state_committed(&self) -> bool {
+        self.running_state_committed
     }
     fn valid(&self, workspace: &str, owner: u64) -> bool {
         if !self.binding.valid(workspace)
             || self.owner_epoch == 0
             || self.owner_epoch > owner
-            || self.running_observed && !self.launch_committed
+            || self.running_state_committed && !self.launch_committed
             || self.event_sha256.as_ref().is_some_and(|s| !hex(s, 64))
         {
             return false;
@@ -273,19 +282,19 @@ impl RunRecord {
         match self.phase {
             Phase::Reserved => {
                 !self.launch_committed
-                    && !self.running_observed
+                    && !self.running_state_committed
                     && self.event_sha256.is_none()
                     && self.owner_epoch == owner
             }
             Phase::LaunchCommitted => {
                 self.launch_committed
-                    && !self.running_observed
+                    && !self.running_state_committed
                     && self.event_sha256.is_none()
                     && self.owner_epoch == owner
             }
             Phase::Running => {
                 self.launch_committed
-                    && self.running_observed
+                    && self.running_state_committed
                     && self.event_sha256.is_none()
                     && self.owner_epoch == owner
             }
@@ -295,13 +304,19 @@ impl RunRecord {
             Phase::Unknown { .. } => self.launch_committed && self.event_sha256.is_none(),
             Phase::Terminal {
                 outcome: Terminal::CancelledBeforeLaunch,
-            } => !self.launch_committed && !self.running_observed && self.event_sha256.is_none(),
+            } => {
+                !self.launch_committed
+                    && !self.running_state_committed
+                    && self.event_sha256.is_none()
+            }
             Phase::Terminal {
                 outcome: Terminal::AbandonedUnknown { .. },
             } => self.launch_committed && self.event_sha256.is_none(),
             Phase::Terminal {
                 outcome: Terminal::Completed | Terminal::Failed { .. } | Terminal::Stopped,
-            } => self.launch_committed && self.running_observed && self.event_sha256.is_some(),
+            } => {
+                self.launch_committed && self.running_state_committed && self.event_sha256.is_some()
+            }
         }
     }
 }
@@ -530,6 +545,10 @@ impl Snapshot {
             return Err(Error::CorruptStore);
         }
         let mut seen = BTreeMap::<String, u64>::new();
+        // Receipts retain a globally ordered tail, never an arbitrary subset.
+        // Each lifecycle action can occur once per dispatch; before rollover
+        // the complete reserve/activation prefix must also be present.
+        let mut dispatch_history = BTreeMap::<&str, u8>::new();
         for r in &self.receipts {
             if !r.key.valid()
                 || !hex(&r.digest, 64)
@@ -553,9 +572,21 @@ impl Snapshot {
                 }
                 continue;
             }
-            let run = self
-                .run(r.dispatch_id.as_deref().ok_or(Error::CorruptStore)?)
-                .map_err(|_| Error::CorruptStore)?;
+            let dispatch = r.dispatch_id.as_deref().ok_or(Error::CorruptStore)?;
+            let run = self.run(dispatch).map_err(|_| Error::CorruptStore)?;
+            let action_bit = match r.action {
+                Action::Reserve => 1,
+                Action::Activate => 2,
+                Action::Stop => 4,
+                Action::MarkUnknown => 8,
+                Action::Reconcile => 16,
+                Action::Revoke => unreachable!("revoke handled above"),
+            };
+            let history = dispatch_history.entry(dispatch).or_default();
+            if *history >= action_bit {
+                return Err(Error::CorruptStore);
+            }
+            *history |= action_bit;
             // A receipt states the phase when committed, but must also be
             // a possible predecessor of the retained current run. Merely
             // matching the action/hash is insufficient (e.g. a forged
@@ -597,7 +628,7 @@ impl Snapshot {
                     }),
                 ) => {
                     run.launch_committed
-                        && !run.running_observed
+                        && !run.running_state_committed
                         && matches!(
                             run.phase,
                             Phase::Unknown {
@@ -621,6 +652,17 @@ impl Snapshot {
             if !phase_matches || r.digest != expected {
                 return Err(Error::CorruptStore);
             }
+        }
+        if self.receipts.len() < MAX_RECEIPTS
+            && self.runs.iter().any(|run| {
+                let actions = dispatch_history
+                    .get(run.identity().dispatch_id.as_str())
+                    .copied()
+                    .unwrap_or(0);
+                actions & 1 == 0 || (actions & 2 != 0) != run.launch_committed
+            })
+        {
+            return Err(Error::CorruptStore);
         }
         if (self.receipts.len() < MAX_RECEIPTS && seen.len() != self.clients.len())
             || seen.iter().any(|(k, v)| self.highwater(k) != Some(*v))
@@ -842,6 +884,41 @@ impl Ledger {
             phase,
         })
     }
+    /// Non-mutating admission preflight for the owning serial coordinator.
+    /// Check scope, per-task attempt policy and capacity before consuming a
+    /// reviewed one-shot approval. Not a reservation or authorization: the
+    /// actual reserve independently rechecks these predicates, exact grant,
+    /// request identity, bound launch, and the durable snapshot CAS.
+    pub fn check_reservation_available(&self, scope: &AttemptScope) -> Result<()> {
+        self.current()?;
+        self.reservation_scope_available(scope)
+    }
+    fn reservation_scope_available(&self, scope: &AttemptScope) -> Result<()> {
+        if scope.validate().is_err() || scope.workspace_epoch != self.s.workspace {
+            return Err(Error::Scope);
+        }
+        if self.s.runs.len() >= MAX_RUNS {
+            return Err(Error::Limit);
+        }
+        let task = TaskKey::from_scope(scope);
+        if self.s.runs.iter().any(|r| {
+            TaskKey::from_identity(r.identity()) == task
+                && (r.identity().attempt >= scope.attempt
+                    || r.phase.holds_slot()
+                    || r.phase
+                        == (Phase::Terminal {
+                            outcome: Terminal::Completed,
+                        }))
+        }) {
+            return Err(Error::DuplicateAttempt);
+        }
+        if self.s.active(None) >= self.s.limits.global as usize
+            || self.s.active(Some(&scope.project_id)) >= self.s.limits.per_project as usize
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
     pub fn reserve(
         &mut self,
         key: RequestKey,
@@ -863,21 +940,14 @@ impl Ledger {
         if !self.s.grant_live(&binding) {
             return Err(Error::Authorization);
         }
-        if self.s.runs.len() >= MAX_RUNS {
-            return Err(Error::Limit);
-        }
-        let task = TaskKey::from_identity(d);
-        if self.s.runs.iter().any(|r| {
-            r.identity().dispatch_id == d.dispatch_id
-                || (TaskKey::from_identity(r.identity()) == task
-                    && (r.identity().attempt >= d.attempt || r.phase.holds_slot()))
-        }) {
-            return Err(Error::DuplicateAttempt);
-        }
-        if self.s.active(None) >= self.s.limits.global as usize
-            || self.s.active(Some(&d.project_id)) >= self.s.limits.per_project as usize
+        self.reservation_scope_available(&d.scope())?;
+        if self
+            .s
+            .runs
+            .iter()
+            .any(|r| r.identity().dispatch_id == d.dispatch_id)
         {
-            return Err(Error::Capacity);
+            return Err(Error::DuplicateAttempt);
         }
         let epoch = self.s.owner_epoch;
         let mut next = self.s.clone();
@@ -886,7 +956,7 @@ impl Ledger {
             owner_epoch: epoch,
             phase: Phase::Reserved,
             launch_committed: false,
-            running_observed: false,
+            running_state_committed: false,
             event_sha256: None,
         });
         let receipt = Self::record(
@@ -988,7 +1058,7 @@ impl Ledger {
         let mut next = self.s.clone();
         let r = next.run_mut(&b.identity.dispatch_id)?;
         r.phase = Phase::Running;
-        r.running_observed = true;
+        r.running_state_committed = true;
         self.commit(next)?;
         Ok(SyntheticWorker {
             binding: permit.binding,
@@ -1081,7 +1151,8 @@ impl Ledger {
         if r.identity() != identity {
             return Err(Error::Scope);
         }
-        if !matches!(r.phase, Phase::LaunchCommitted | Phase::Stopping) || r.running_observed {
+        if !matches!(r.phase, Phase::LaunchCommitted | Phase::Stopping) || r.running_state_committed
+        {
             return Err(Error::InvalidTransition);
         }
         r.phase = Phase::Unknown {

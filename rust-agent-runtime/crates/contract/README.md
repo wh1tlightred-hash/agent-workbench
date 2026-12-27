@@ -39,3 +39,10 @@ authorization and fail closed; this crate's catalog is memory-only and cannot
 reconstruct a trusted completion receipt from persisted wire data. Real file
 access, artifact storage across restart, publish/merge, broader agent tool
 approvals and actual external side effects remain out of scope.
+
+Attempt previews are repeatable before approval. Once the in-memory
+catalog seals a launch, it consumes that task's attempt watermark. The
+same or older attempt is refused already at review time even if the
+caller loses the sealed launch spec or a durable reservation later
+fails or is uncertain. A strictly larger attempt still needs fresh
+approval and must pass the durable ledger's attempt/capacity rules.

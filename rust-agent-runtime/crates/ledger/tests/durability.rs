@@ -284,6 +284,12 @@ fn abrupt_subprocess_exit_at_every_durable_boundary() {
                 assert_eq!(recovered.active_slots(None), 0);
             }
             "launch_committed" | "running" => {
+                // The self-test child never spawns an Agent. A committed
+                // Running state is deliberately not a spawn observation.
+                assert_eq!(
+                    recovered.runs()[0].running_state_committed(),
+                    point == "running"
+                );
                 assert!(matches!(recovered.runs()[0].phase(), Phase::Unknown { .. }));
                 assert_eq!(recovered.dispatch_commits(), 1);
                 assert_eq!(recovered.active_slots(None), 1);
@@ -550,6 +556,10 @@ fn receipt_rollover_never_reexecutes_old_identity() {
     );
     assert_eq!(ledger.revision(), before);
     assert_eq!(ledger.runs().len(), 129);
+    drop(ledger);
+    let recovered = Ledger::recover(&path, WORKSPACE).unwrap();
+    assert_eq!(recovered.runs().len(), 129);
+    assert_eq!(recovered.receipt(&req(1)).unwrap(), ReceiptStatus::Expired);
 }
 
 #[test]
@@ -658,7 +668,7 @@ fn catalog_revocation_between_durable_activation_and_begin_prevents_synthetic_la
     );
     assert_eq!(ledger.revision(), revision);
     assert_eq!(ledger.runs()[0].phase(), Phase::LaunchCommitted);
-    assert!(!ledger.runs()[0].running_observed());
+    assert!(!ledger.runs()[0].running_state_committed());
     ledger.mark_launch_uncertain(req(3), &d).unwrap();
     assert!(matches!(ledger.runs()[0].phase(), Phase::Unknown { .. }));
     assert_eq!(ledger.active_slots(None), 1);
@@ -748,4 +758,185 @@ fn corrupt_activation_receipt_on_reserved_row_is_rejected() {
         Ledger::recover(&path, WORKSPACE).err(),
         Some(LedgerError::CorruptStore)
     );
+}
+
+#[test]
+fn admission_preflight_does_not_consume_review_or_request() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut ledger = create(&path, 1, 1);
+    let mut c = catalog("p", "g");
+    let first = prepare(&mut c, &scope("p", "g", 1, 1), 1);
+    let first_id = first.envelope().identity.clone();
+    ledger.reserve(req(1), first, 1).unwrap();
+    let second = scope("p", "g", 2, 1);
+    let revision = ledger.revision();
+    assert_eq!(
+        ledger.check_reservation_available(&second),
+        Err(LedgerError::Capacity)
+    );
+    assert_eq!(
+        ledger.check_reservation_available(&second),
+        Err(LedgerError::Capacity)
+    );
+    assert_eq!(ledger.revision(), revision);
+    assert_eq!(ledger.receipt(&req(2)).unwrap(), ReceiptStatus::Unknown);
+    ledger.stop(req(2), &first_id).unwrap();
+    assert_eq!(ledger.check_reservation_available(&second), Ok(()));
+    let fresh = prepare(&mut c, &second, 2);
+    assert!(ledger.reserve(req(3), fresh, 1).unwrap().prepared.is_some());
+}
+
+#[test]
+fn completed_task_not_retryable_even_after_reopen_exact_replay_still_ok() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut ledger = create(&path, 1, 1);
+    let mut c = catalog("p", "g");
+    let s = scope("p", "g", 1, 1);
+    let mut r = ledger.reserve(req(1), prepare(&mut c, &s, 1), 1).unwrap();
+    let permit = ledger
+        .activate(req(2), r.prepared.as_mut().unwrap(), &c)
+        .unwrap()
+        .permit
+        .unwrap();
+    let mut worker = ledger.begin_synthetic(permit, &c).unwrap();
+    good(&mut worker);
+    assert_eq!(
+        ledger
+            .finish(worker, ProcessObservation::ExitSuccess)
+            .unwrap()
+            .phase,
+        Phase::Terminal {
+            outcome: Terminal::Completed
+        }
+    );
+    drop(ledger);
+    let mut ledger = Ledger::recover(&path, WORKSPACE).unwrap();
+    let revision = ledger.revision();
+    let second = scope("p", "g", 1, 2);
+    let mut c = catalog("p", "g");
+    assert_eq!(
+        ledger.check_reservation_available(&second),
+        Err(LedgerError::DuplicateAttempt)
+    );
+    assert_eq!(
+        ledger.reserve(req(3), prepare(&mut c, &second, 2), 1).err(),
+        Some(LedgerError::DuplicateAttempt)
+    );
+    let mut old = catalog("p", "g");
+    let replay = ledger.reserve(req(1), prepare(&mut old, &s, 1), 1).unwrap();
+    assert!(replay.receipt.replayed && replay.prepared.is_none());
+    assert_eq!(ledger.revision(), revision);
+    assert_eq!(ledger.receipt(&req(3)).unwrap(), ReceiptStatus::Unknown);
+    // Intentional new work requires a distinct task/job identity.
+    let fresh = scope("p", "g", 2, 1);
+    assert_eq!(ledger.check_reservation_available(&fresh), Ok(()));
+    assert!(
+        ledger
+            .reserve(req(3), prepare(&mut c, &fresh, 3), 1)
+            .unwrap()
+            .prepared
+            .is_some()
+    );
+}
+
+fn rewrite_snapshot(path: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let bytes: Vec<u8> = conn
+        .query_row("SELECT payload FROM awb_run_snapshot WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    edit(&mut value);
+    conn.execute(
+        "UPDATE awb_run_snapshot SET payload=?1 WHERE id=1",
+        [serde_json::to_vec(&value).unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn corrupt_lifecycle_receipt_duplicates_and_order_rejected() {
+    for case in [
+        "duplicate_reserve",
+        "duplicate_activate",
+        "activation_before_reserve",
+        "missing_reserve",
+        "missing_activation",
+    ] {
+        let dir = Temp::new();
+        let path = dir.file();
+        let mut ledger = create(&path, 1, 1);
+        let mut c = catalog("p", "g");
+        let mut r = ledger
+            .reserve(req(1), prepare(&mut c, &scope("p", "g", 1, 1), 1), 1)
+            .unwrap();
+        let activation = ledger
+            .activate(req(2), r.prepared.as_mut().unwrap(), &c)
+            .unwrap();
+        drop(activation);
+        drop(ledger);
+        rewrite_snapshot(&path, |v| {
+            let receipts = v["receipts"].as_array_mut().unwrap();
+            match case {
+                "duplicate_reserve" | "duplicate_activate" => {
+                    let mut dup = receipts[usize::from(case == "duplicate_activate")].clone();
+                    dup["key"]["seq"] = serde_json::json!(3);
+                    receipts.push(dup);
+                    v["clients"][0]["highest"] = serde_json::json!(3);
+                }
+                "activation_before_reserve" => {
+                    receipts.swap(0, 1);
+                    receipts[0]["key"]["seq"] = serde_json::json!(1);
+                    receipts[1]["key"]["seq"] = serde_json::json!(2);
+                }
+                "missing_reserve" => {
+                    receipts.remove(0);
+                }
+                "missing_activation" => {
+                    receipts.remove(1);
+                    v["clients"][0]["highest"] = serde_json::json!(1);
+                }
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(
+            Ledger::recover(&path, WORKSPACE).err(),
+            Some(LedgerError::CorruptStore),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn legacy_running_observed_row_migrates_without_claiming_child_spawn() {
+    let dir = Temp::new();
+    let path = dir.file();
+    let mut ledger = create(&path, 1, 1);
+    let mut c = catalog("p", "g");
+    let mut r = ledger
+        .reserve(req(1), prepare(&mut c, &scope("p", "g", 1, 1), 1), 1)
+        .unwrap();
+    let permit = ledger
+        .activate(req(2), r.prepared.as_mut().unwrap(), &c)
+        .unwrap()
+        .permit
+        .unwrap();
+    let worker = ledger.begin_synthetic(permit, &c).unwrap();
+    drop(worker); // no Agent process has ever been launched
+    drop(ledger);
+    rewrite_snapshot(&path, |v| {
+        let run = v["runs"][0].as_object_mut().unwrap();
+        let committed = run.remove("running_state_committed").unwrap();
+        run.insert("running_observed".into(), committed);
+    });
+    let reopened = Ledger::recover(&path, WORKSPACE).unwrap();
+    assert!(matches!(reopened.runs()[0].phase(), Phase::Unknown { .. }));
+    assert!(reopened.runs()[0].running_state_committed());
+    assert_eq!(reopened.active_slots(None), 1);
+    let view = serde_json::to_value(reopened.status().unwrap()).unwrap();
+    assert_eq!(view["runs"][0]["running_state_committed"], true);
+    assert!(view["runs"][0].get("running_observed").is_none());
 }

@@ -229,8 +229,23 @@ impl ReviewCatalog {
         }
         Ok(a)
     }
+    fn check_fresh_attempt(&self, scope: &AttemptScope) -> Result<()> {
+        if self
+            .attempt_watermarks
+            .get(&(scope.run_id.clone(), scope.job_id))
+            .is_some_and(|n| scope.attempt <= *n)
+        {
+            return Err(Error::StaleAttempt);
+        }
+        Ok(())
+    }
+
     pub fn review_work_order(&self, d: WorkOrderDraft) -> Result<WorkOrder> {
         self.check_scope(&d.scope)?;
+        // Approval consumes the watermark even if the durable reservation is
+        // later rejected or uncertain. Do not present another unusable review
+        // for the same/older attempt, and never rewind a consumed identity.
+        self.check_fresh_attempt(&d.scope)?;
         if d.source_keys.len().saturating_add(d.handoff_keys.len()) > MAX_REFS {
             return Err(Error::Limit);
         }
@@ -297,12 +312,8 @@ impl ReviewCatalog {
             .ok_or(Error::Connector)?
             .clone();
         let key = (expected.run_id.clone(), expected.job_id);
-        if self
-            .attempt_watermarks
-            .get(&key)
-            .is_some_and(|n| expected.attempt <= *n)
-            || self.dispatches.contains(dispatch_id)
-        {
+        self.check_fresh_attempt(expected)?;
+        if self.dispatches.contains(dispatch_id) {
             return Err(Error::StaleAttempt);
         }
         if self.dispatches.len() >= MAX_CATALOG {

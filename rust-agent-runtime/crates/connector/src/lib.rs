@@ -12,6 +12,7 @@ use awb_agent_contract::{
 use awb_durable_agent_ledger::{
     Error as LedgerError, Ledger, Phase, Settlement, SyntheticWorker, Terminal,
 };
+pub use awb_owned_process::GroupSignalOutcome;
 use awb_owned_process::{LocalStop, OwnedProcess, ProcessExit};
 use ring::digest::{Context, SHA256};
 use std::{
@@ -183,7 +184,7 @@ impl SyntheticConnector {
             text: None,
             error: None,
             spawned: false,
-            root_exit_observed: false,
+            lifecycle: ProcessLifecycle::default(),
         };
         let result = self.execute(&mut run, cancel);
         if let Err(error) = result {
@@ -234,13 +235,7 @@ impl SyntheticConnector {
             }
         })?;
         run.spawned = true;
-        let result = supervise(
-            &mut child,
-            wire,
-            deadline,
-            cancel,
-            &mut run.root_exit_observed,
-        );
+        let result = supervise(&mut child, wire, deadline, cancel, &mut run.lifecycle);
         let (bytes, exit) = result?;
         check_signal(cancel, deadline)?;
         match parse_events(&mut run.worker, &bytes) {
@@ -270,7 +265,7 @@ pub struct ConnectorRun {
     text: Option<String>,
     error: Option<ConnectorError>,
     spawned: bool,
-    root_exit_observed: bool,
+    lifecycle: ProcessLifecycle,
 }
 impl fmt::Debug for ConnectorRun {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -281,8 +276,17 @@ impl ConnectorRun {
     pub fn process_spawned(&self) -> bool {
         self.spawned
     }
+    /// Root exit observed before requesting group termination.
     pub fn root_exit_observed(&self) -> bool {
-        self.root_exit_observed
+        self.lifecycle.root_exit_observed
+    }
+    /// Actual direct root reaped by explicit supervisor cleanup. No claim
+    /// about descendants or external/provider effects.
+    pub fn cleanup_root_reaped(&self) -> bool {
+        self.lifecycle.group_signal.is_some()
+    }
+    pub fn cleanup_group_signal(&self) -> Option<GroupSignalOutcome> {
+        self.lifecycle.group_signal
     }
     pub fn error(&self) -> Option<ConnectorError> {
         self.error
@@ -307,7 +311,7 @@ impl ConnectorRun {
             text,
             error: self.error,
             spawned: self.spawned,
-            root_exit_observed: self.root_exit_observed,
+            lifecycle: self.lifecycle,
         })
     }
 }
@@ -316,7 +320,7 @@ pub struct ConnectorSettlement {
     text: Option<String>,
     error: Option<ConnectorError>,
     spawned: bool,
-    root_exit_observed: bool,
+    lifecycle: ProcessLifecycle,
 }
 impl ConnectorSettlement {
     pub fn text(&self) -> Option<&str> {
@@ -325,8 +329,17 @@ impl ConnectorSettlement {
     pub fn process_spawned(&self) -> bool {
         self.spawned
     }
+    /// Root exit observed before requesting group termination.
     pub fn root_exit_observed(&self) -> bool {
-        self.root_exit_observed
+        self.lifecycle.root_exit_observed
+    }
+    /// Actual direct root reaped by explicit supervisor cleanup. No claim
+    /// about descendants or external/provider effects.
+    pub fn cleanup_root_reaped(&self) -> bool {
+        self.lifecycle.group_signal.is_some()
+    }
+    pub fn cleanup_group_signal(&self) -> Option<GroupSignalOutcome> {
+        self.lifecycle.group_signal
     }
     pub fn error(&self) -> Option<ConnectorError> {
         self.error
@@ -433,9 +446,19 @@ fn discard_stderr(mut pipe: impl Read) -> Result<()> {
         }
     }
 }
-fn stop(child: &mut OwnedProcess) -> Result<()> {
+#[derive(Clone, Copy, Default)]
+struct ProcessLifecycle {
+    root_exit_observed: bool,
+    // Stored only after the exact owned root was actually reaped. No claim
+    // that all descendants or external effects have stopped.
+    group_signal: Option<GroupSignalOutcome>,
+}
+fn stop(child: &mut OwnedProcess, lifecycle: &mut ProcessLifecycle) -> Result<()> {
     match child.stop_for(STOP_GRACE) {
-        Ok(LocalStop::RootReapedGroupSignaled) => Ok(()),
+        Ok(LocalStop::RootReaped { group }) => {
+            lifecycle.group_signal = Some(group);
+            Ok(())
+        }
         _ => Err(ConnectorError::CleanupUnconfirmed),
     }
 }
@@ -463,11 +486,14 @@ fn supervise(
     wire: Vec<u8>,
     deadline: Instant,
     cancel: &AtomicBool,
-    root_observed: &mut bool,
+    lifecycle: &mut ProcessLifecycle,
 ) -> Result<(Vec<u8>, ProcessExit)> {
-    let mut input = child.take_stdin().ok_or(ConnectorError::Spawn)?;
-    let output = child.take_stdout().ok_or(ConnectorError::Spawn)?;
-    let errors = child.take_stderr().ok_or(ConnectorError::Spawn)?;
+    let (Some(mut input), Some(output), Some(errors)) =
+        (child.take_stdin(), child.take_stdout(), child.take_stderr())
+    else {
+        stop(child, lifecycle)?;
+        return Err(ConnectorError::Spawn);
+    };
     let (tx, rx) = mpsc::sync_channel(3);
     let mut workers = Vec::with_capacity(3);
     let x = tx.clone();
@@ -481,7 +507,7 @@ fn supervise(
     match input_worker {
         Ok(w) => workers.push(w),
         Err(_) => {
-            stop(child)?;
+            stop(child, lifecycle)?;
             return Err(ConnectorError::Spawn);
         }
     }
@@ -494,7 +520,7 @@ fn supervise(
     match stdout_worker {
         Ok(w) => workers.push(w),
         Err(_) => {
-            let cleanup = stop(child);
+            let cleanup = stop(child, lifecycle);
             let drained = join_bounded(workers);
             cleanup?;
             drained?;
@@ -509,7 +535,7 @@ fn supervise(
     match stderr_worker {
         Ok(w) => workers.push(w),
         Err(_) => {
-            let cleanup = stop(child);
+            let cleanup = stop(child, lifecycle);
             let drained = join_bounded(workers);
             cleanup?;
             drained?;
@@ -542,10 +568,11 @@ fn supervise(
         if exit.is_none() {
             match child.try_wait() {
                 Ok(Some(observed)) => {
-                    *root_observed = true;
+                    lifecycle.root_exit_observed = true;
                     // Do not join possibly inherited pipes until the owned
-                    // process group has been signaled and root reaped.
-                    if let Err(error) = stop(child) {
+                    // group signal request is accepted or the kernel reports
+                    // it absent, and the root has actually been reaped.
+                    if let Err(error) = stop(child, lifecycle) {
                         break Err(error);
                     }
                     match child.try_wait() {
@@ -566,7 +593,11 @@ fn supervise(
         }
         thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
     };
-    let cleanup = if exit.is_some() { Ok(()) } else { stop(child) };
+    let cleanup = if exit.is_some() {
+        Ok(())
+    } else {
+        stop(child, lifecycle)
+    };
     let drained = join_bounded(workers);
     cleanup?;
     drained?;

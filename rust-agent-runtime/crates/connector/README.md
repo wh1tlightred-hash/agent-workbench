@@ -24,3 +24,11 @@ ownership is not a sandbox for untrusted or detached descendants; if a worker
 cannot drain after bounded cleanup, report unknown rather than wait forever.
 No real DSH, Codex, HTTP provider, user secrets, credentials, remote action,
 or claims of external-agent acceptance. No real CLI is enabled.
+
+Lifecycle evidence is separated: `process_spawned` confirms the owned spawn,
+`root_exit_observed` only a direct root exit seen before group cleanup,
+`cleanup_root_reaped` only successful explicit reaping by the supervisor.
+`cleanup_group_signal` distinguishes the accepted signal request from ESRCH
+(group absent), and remains absent without an explicit successful root reap.
+None confirms full descendant drain or remote effects. Timeout/cancellation
+still remain Unknown regardless of local cleanup.

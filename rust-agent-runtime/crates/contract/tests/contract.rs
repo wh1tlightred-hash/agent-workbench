@@ -217,6 +217,11 @@ fn connectors_attempts_and_pre_activation_revocation_fail_closed() {
         c.approve_launch(w, &s, ("disabled", "v1", "synthetic"), &id(1)),
         Err(Error::Connector)
     ));
+    // A reviewed preview from before the first approval must also fail
+    // when the corresponding attempt is consumed by another approval.
+    let same = c
+        .review_work_order(draft(&s, Role::Worker, vec![k.clone()], vec![], vec![]))
+        .unwrap();
     let spec = launch(
         &mut c,
         &s,
@@ -227,9 +232,6 @@ fn connectors_attempts_and_pre_activation_revocation_fail_closed() {
         vec![],
         vec![],
     );
-    let same = c
-        .review_work_order(draft(&s, Role::Worker, vec![k.clone()], vec![], vec![]))
-        .unwrap();
     assert!(matches!(
         c.approve_launch(same, &s, ("fake-b", "v1", "synthetic"), &id(2)),
         Err(Error::StaleAttempt)
@@ -915,4 +917,46 @@ fn reviewer_cannot_launder_own_work_through_intermediate_handoff() {
         ))
         .is_ok()
     );
+}
+
+#[test]
+fn consumed_attempt_cannot_be_presented_for_review_again() {
+    let mut c = cat();
+    let attempted = scope(1, "alice", AgentStep::Work, 2);
+    let draft_for = |s: &AttemptScope| draft(s, Role::Worker, vec![], vec![], vec![]);
+    let first = c.review_work_order(draft_for(&attempted)).unwrap();
+    // Multiple previews are harmless before a launch approval is consumed.
+    let reviewed_later = c.review_work_order(draft_for(&attempted)).unwrap();
+    assert_eq!(first.work_sha256(), reviewed_later.work_sha256());
+    let spec = c
+        .approve_launch(first, &attempted, ("fake-a", "v1", "synthetic"), &id(1))
+        .unwrap();
+    // Losing the sealed spec after reservation rejection/ambiguity must not
+    // rewind the catalog. A new preview of this attempt would be misleading.
+    drop(spec);
+    assert!(matches!(
+        c.review_work_order(draft_for(&attempted)),
+        Err(Error::StaleAttempt)
+    ));
+    assert!(matches!(
+        c.approve_launch(
+            reviewed_later,
+            &attempted,
+            ("fake-a", "v1", "synthetic"),
+            &id(2)
+        ),
+        Err(Error::StaleAttempt)
+    ));
+    let older = scope(1, "alice", AgentStep::Work, 1);
+    assert!(matches!(
+        c.review_work_order(draft_for(&older)),
+        Err(Error::StaleAttempt)
+    ));
+    let next = scope(1, "alice", AgentStep::Work, 3);
+    assert!(c.review_work_order(draft_for(&next)).is_ok());
+    let other_job = scope(2, "alice", AgentStep::Work, 1);
+    assert!(c.review_work_order(draft_for(&other_job)).is_ok());
+    let mut other_run = attempted;
+    other_run.run_id = "second-run".into();
+    assert!(c.review_work_order(draft_for(&other_run)).is_ok());
 }

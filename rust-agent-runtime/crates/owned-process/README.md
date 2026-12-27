@@ -9,10 +9,11 @@ writes bounded fixture input; terminate_and_wait before joining drainer
 threads, including after ordinary root exit (descendants can inherit pipes).
 
 Linux uses process_group(0), waitid(WNOWAIT), then sends SIGKILL only to its
-still-owned process group, finally reaps the root. Explicit timeout is not
-success. RootReapedGroupSignaled is local cooperative-fixture evidence,
-not a proof of all remote effects, hostile-child containment, or cleanup
-after abrupt death of the supervisor. External concurrent reaping or children
+still-owned process group, finally reaps the root. The result distinguishes
+a successful signal syscall from ESRCH (group reported absent). Both can
+precede an actually reaped root; neither proves descendants drained,
+remote effects, hostile-child containment, or cleanup after abrupt death
+of the supervisor. Explicit timeout never reports a reaped root. External concurrent reaping or children
 escaping the group are outside the contract.
 
 Windows and other OSes reject fixture spawn, with no uncontained fallback.

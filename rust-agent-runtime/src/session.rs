@@ -7,7 +7,7 @@ use crate::{
 use awb_agent_contract::{
     AgentStep, AttemptScope, ReviewCatalog, Role, WorkOrder, WorkOrderDraft, sha256,
 };
-use awb_durable_agent_ledger::{Phase, ReceiptStatus, RequestKey, Terminal};
+use awb_durable_agent_ledger::{Error as LedgerError, Phase, ReceiptStatus, RequestKey, Terminal};
 use awb_synthetic_agent_cli::{SyntheticConnector, descriptor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -143,7 +143,12 @@ impl RuntimeSession {
             .map_err(|_| "ledger_status_failed")?;
         if view.runs.iter().any(|r| {
             r.identity().job_id == job_id
-                && (r.identity().attempt >= attempt || !matches!(r.phase(), Phase::Terminal { .. }))
+                && (r.identity().attempt >= attempt
+                    || !matches!(r.phase(), Phase::Terminal { .. })
+                    || r.phase()
+                        == (Phase::Terminal {
+                            outcome: Terminal::Completed,
+                        }))
         }) {
             return Err("attempt_not_available");
         }
@@ -264,6 +269,17 @@ impl RuntimeSession {
         ) {
             return Err("request_key_not_new");
         }
+        // A deterministic admission rejection must not consume the catalog
+        // approval/watermark or bind a request with no durable receipt.
+        self.workspace
+            .ledger
+            .check_reservation_available(&pending.scope)
+            .map_err(|e| match e {
+                LedgerError::Capacity | LedgerError::DuplicateAttempt | LedgerError::Limit => {
+                    "reservation_unavailable"
+                }
+                _ => "reservation_status_unavailable",
+            })?;
         let order = pending.order.take().ok_or("fresh_review_required")?;
         pending.bound = Some((client.to_owned(), reserve_seq, activate_seq));
         let dispatch_id = pending.dispatch_id.clone();
@@ -341,6 +357,8 @@ impl RuntimeSession {
             json!({"ok":true,"event":"executed","dispatch_id":dispatch_id,
             "reserve_receipt":reservation.receipt,"activate_receipt":activated.receipt,
             "phase":phase,"process_spawned":finished.process_spawned(),"root_exit_observed":finished.root_exit_observed(),
+            "cleanup_root_reaped":finished.cleanup_root_reaped(),
+            "cleanup_group_signal":finished.cleanup_group_signal().map(|outcome|outcome.as_str()),
             "connector_error":finished.error().map(|e|format!("{e:?}")),"artifact":local_artifact,"artifact_error":artifact_error}),
         )
     }

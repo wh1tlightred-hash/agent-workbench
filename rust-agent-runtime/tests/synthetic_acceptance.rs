@@ -338,6 +338,11 @@ impl Fixture {
             "actual owned synthetic child must start"
         );
         assert_eq!(response["root_exit_observed"], true);
+        assert_eq!(response["cleanup_root_reaped"], true);
+        assert!(matches!(
+            response["cleanup_group_signal"].as_str(),
+            Some("signal_request_accepted" | "group_absent")
+        ));
         assert!(response["connector_error"].is_null());
         assert!(response["artifact_error"].is_null());
         let artifact = &response["artifact"];
@@ -377,7 +382,11 @@ impl Fixture {
         assert_eq!(run["phase"], response["phase"]);
         assert_eq!(run["binding"]["identity"], record["identity"]);
         assert_eq!(run["launch_committed"], true);
-        assert_eq!(run["running_observed"], true);
+        assert_eq!(run["running_state_committed"], true);
+        assert!(
+            run.get("running_observed").is_none(),
+            "commit is not proof of actual process observation"
+        );
         assert_eq!(run["event_sha256"], record["event_sha256"]);
         hex(text_field(&record, "event_sha256"), 64);
         bytes
@@ -549,6 +558,17 @@ fn uncertain_recovery(scenario: &str, reason: &str) {
     assert_eq!(result["process_spawned"], true);
     assert_eq!(result["phase"]["phase"], "unknown");
     assert_eq!(result["phase"]["reason"], reason);
+    assert_eq!(result["cleanup_root_reaped"], true);
+    assert!(matches!(
+        result["cleanup_group_signal"].as_str(),
+        Some("signal_request_accepted" | "group_absent")
+    ));
+    if scenario == "timeout" {
+        assert_eq!(
+            result["root_exit_observed"], false,
+            "cleanup reaping is not a natural exit observation"
+        );
+    }
     assert!(result["artifact"].is_null());
     assert!(f.artifacts().is_empty());
     let view = status(&mut s);
@@ -606,7 +626,7 @@ fn bounded_command_rejected_without_launch_or_mutated_result() {
 }
 
 #[test]
-fn exhausted_capacity_has_no_receipts_and_retry_must_reconcile_not_report_success() {
+fn exhausted_capacity_preflight_consumes_neither_attempt_nor_receipts() {
     let f = Fixture::new();
     let (mut s, _) = f.start();
     // Two distinct synthetic malformed runs settle Unknown, each retaining
@@ -628,28 +648,131 @@ fn exhausted_capacity_has_no_receipts_and_retry_must_reconcile_not_report_succes
     let reviewed = fresh(&mut s, 3, 1, "success");
     let third = execute(&reviewed, CLIENT, 5);
     let initial = s.request(&third);
-    refused(&initial, "reserve_failed_check_receipt");
+    refused(&initial, "reservation_unavailable");
     assert_eq!(receipt(&mut s, 5), serde_json::json!({"status":"unknown"}));
     assert_eq!(receipt(&mut s, 6), serde_json::json!({"status":"unknown"}));
     assert_eq!(status(&mut s), full);
+    // Preflight refusal is definitive and non-consuming. Repeating the same
+    // request still fails without claiming success or binding a fake receipt.
     let replay = s.request(&third);
-    assert_eq!(
-        replay["ok"], false,
-        "uncommitted dispatch must never report success: {replay}"
+    refused(&replay, "reservation_unavailable");
+    assert_eq!(receipt(&mut s, 5), serde_json::json!({"status":"unknown"}));
+    assert_eq!(receipt(&mut s, 6), serde_json::json!({"status":"unknown"}));
+    assert_eq!(status(&mut s), full);
+    // Same attempt can be reviewed again; deterministic preflight must not
+    // advance the in-memory catalog watermark or consume the request key.
+    let again = fresh(&mut s, 3, 1, "success");
+    assert_ne!(again["approval_sha256"], reviewed["approval_sha256"]);
+    refused(&s.request(&third), "approval_mismatch");
+    refused(
+        &s.request(&execute(&again, CLIENT, 5)),
+        "reservation_unavailable",
     );
-    assert_eq!(replay["event"], "reconcile_required");
-    assert_eq!(replay["error"], "dispatch_not_fully_receipted");
-    assert_eq!(replay["process_spawned"], false);
-    assert_eq!(replay["dispatch_id"], reviewed["dispatch_id"]);
-    assert_eq!(
-        replay["reserve_receipt"],
-        serde_json::json!({"status":"unknown"})
-    );
-    assert_eq!(
-        replay["activate_receipt"],
-        serde_json::json!({"status":"unknown"})
-    );
+    assert_eq!(receipt(&mut s, 5), serde_json::json!({"status":"unknown"}));
+    assert_eq!(receipt(&mut s, 6), serde_json::json!({"status":"unknown"}));
     assert_eq!(status(&mut s), full);
     assert!(f.artifacts().is_empty());
+    exit_session(&mut s);
+}
+
+#[test]
+fn completed_job_cannot_be_dispatched_again_without_a_fresh_job() {
+    let f = Fixture::new();
+    let (mut s, _) = f.start();
+    let reviewed = fresh(&mut s, 13, 1, "success");
+    let original = s.request(&execute(&reviewed, CLIENT, 1));
+    event(&original, "executed");
+    assert_eq!(original["process_spawned"], true);
+    let before = status(&mut s);
+    let bytes = f.assert_result(&original, &before, &reviewed);
+    for attempt in [1, 2, 17] {
+        let deny = s.request(
+            &serde_json::json!({"op":"review","job_id":13,"attempt":attempt,"scenario":"success"}),
+        );
+        assert_eq!(deny["ok"], false, "completed task is not retryable: {deny}");
+        refused(&deny, "attempt_not_available");
+    }
+    assert_eq!(status(&mut s), before);
+    exit_session(&mut s);
+    let (mut s, reopened) = f.start();
+    let deny =
+        s.request(&serde_json::json!({"op":"review","job_id":13,"attempt":2,"scenario":"success"}));
+    assert_eq!(
+        deny["ok"], false,
+        "completed task is not retryable after reopen: {deny}"
+    );
+    refused(&deny, "attempt_not_available");
+    assert_eq!(status(&mut s), reopened);
+    assert_eq!(f.artifacts().len(), 1);
+    assert_eq!(fs::read(f.artifacts().first().unwrap()).unwrap(), bytes);
+    // A new explicitly reviewed job is a different intent, not a retry of
+    // a completed job. Demonstrate that the same host remains usable.
+    let next = fresh(&mut s, 14, 1, "success");
+    let completed = s.request(&execute(&next, CLIENT, 3));
+    event(&completed, "executed");
+    let after = status(&mut s);
+    assert_eq!(after["dispatch_commits"], 2);
+    f.assert_result(&completed, &after, &next);
+    assert_eq!(f.artifacts().len(), 2);
+    exit_session(&mut s);
+}
+
+#[test]
+fn nonprivate_workspace_objects_are_refused_without_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let (mut s, before) = f.start();
+    exit_session(&mut s);
+    // All objects belong exclusively to this disposable fixture; no real
+    // profile or unrelated filesystem permission is touched.
+    let database = f.root.join("ledger.sqlite");
+    let marker = f.root.join("workspace.json");
+    let db = fs::read(&database).unwrap();
+    let mark = fs::read(&marker).unwrap();
+    for object in [
+        f.root.clone(),
+        f.root.join("fixture-workdir"),
+        f.root.join("artifacts"),
+        marker.clone(),
+        database.clone(),
+        f.root.join("ledger.sqlite.awb-host.lock"),
+    ] {
+        let metadata = fs::symlink_metadata(&object).unwrap();
+        let old = metadata.permissions();
+        let widened = fs::Permissions::from_mode(if metadata.is_dir() { 0o755 } else { 0o644 });
+        fs::set_permissions(&object, widened).unwrap();
+        let mut opened = Session::spawn(&f.host, &["synthetic-session", f.root.to_str().unwrap()]);
+        let result = opened.receive();
+        // Restore the precise original permission before asserting, including
+        // on regression failure, so cleanup never runs in a widened directory.
+        let rejected = if result["ok"] == false {
+            !opened.finish()
+        } else {
+            exit_session(&mut opened);
+            false
+        };
+        fs::set_permissions(&object, old).unwrap();
+        assert!(
+            rejected,
+            "workspace opened with nonprivate object {}: {result}",
+            object.file_name().unwrap().to_string_lossy()
+        );
+        refused(&result, "workspace_open_failed");
+        assert_eq!(
+            fs::read(&database).unwrap(),
+            db,
+            "refusal must not trigger recovery"
+        );
+        assert_eq!(fs::read(&marker).unwrap(), mark);
+        assert!(f.artifacts().is_empty());
+    }
+    let (mut s, after) = f.start();
+    assert_eq!(
+        after["owner_epoch"].as_u64().unwrap(),
+        before["owner_epoch"].as_u64().unwrap() + 1,
+        "attempted nonprivate opens must not recover ledger"
+    );
+    assert_eq!(after["dispatch_commits"], 0);
+    assert_eq!(after["runs"], before["runs"]);
     exit_session(&mut s);
 }
