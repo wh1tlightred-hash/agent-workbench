@@ -1,0 +1,201 @@
+name: Isolated Windows synthetic fixture process ownership
+
+# Only the separately reviewed development-branch publication should trigger
+# this experimental native suite. No pull_request or manual unreviewed ref.
+on:
+  push:
+    branches:
+      - rust-rewrite
+    paths:
+      - 'experiments/awb-windows-owned-fixture/**'
+      - '.github/workflows/windows-synthetic-fixture.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  default-linux-gate:
+    name: Linux unsupported gate (not a Windows execution test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: experiments/awb-windows-owned-fixture
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact checkout and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustc +1.101.0 --version --verbose
+          cargo +1.101.0 fetch --locked
+      - name: Check isolated default gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.101.0 fmt --check
+          cargo +1.101.0 clippy --locked --offline --all-features --all-targets -- -D warnings
+          cargo +1.101.0 test --locked --offline --all-features --all-targets -- --test-threads=1 --color never | tee "$RUNNER_TEMP/awb-linux-default-gate.log"
+          grep -Eq '^test default_gate_refuses_launch \.\.\. ok$' "$RUNNER_TEMP/awb-linux-default-gate.log"
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/awb-linux-default-gate.log"
+          echo 'Linux default gate refuses Windows launch. This is not a Windows runtime test.' >> "$GITHUB_STEP_SUMMARY"
+
+  native-windows:
+    name: Native Windows fixed fixture (Rust ${{ matrix.rust }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ['1.85.0', '1.101.0']
+    env:
+      AWB_CI_TOOLCHAIN: ${{ matrix.rust }}
+    defaults:
+      run:
+        working-directory: experiments/awb-windows-owned-fixture
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact checkout and install pinned native Windows Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $head = (& git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          $toolchain = $env:AWB_CI_TOOLCHAIN
+          & rustup toolchain install $toolchain --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust setup failed' }
+          $rust = @(& rustc "+$toolchain" --version --verbose)
+          if ($LASTEXITCODE -ne 0 -or -not ($rust -contains 'host: x86_64-pc-windows-msvc')) { throw 'Expected native x64 MSVC host' }
+          $rust
+          & cargo "+$toolchain" fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Locked dependency fetch failed' }
+
+      - name: Native compile, enroll exact fixture, link and run nine fixed-fixture tests
+        id: native
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $toolchain = $env:AWB_CI_TOOLCHAIN
+          $arch = 'x86_64-pc-windows-msvc'
+          $suffix = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$toolchain"
+          $target = Join-Path $env:RUNNER_TEMP "awb-fixture-target-$suffix"
+          $evidence = Join-Path $env:RUNNER_TEMP "awb-fixture-evidence-$suffix"
+          if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $evidence)) { throw 'Expected fresh isolated CI directories' }
+          New-Item -ItemType Directory -Path $target | Out-Null
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          $env:CARGO_TARGET_DIR = $target
+          # There is no caller-supplied enrollment. The default gate is tested
+          # without the feature; the enrollment is generated below in this job.
+          Remove-Item Env:AWB_FIXED_FIXTURE_SHA256 -ErrorAction SilentlyContinue
+
+          function Assert-Native([string]$Label) {
+            if ($LASTEXITCODE -ne 0) { throw "$Label failed with exit $LASTEXITCODE" }
+          }
+          function Hash-Sha256([string]$Path) {
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Expected exact file: $Path" }
+            return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $common = @('--locked', '--offline', '--target', $arch)
+          $optIn = @('--features', 'windows-fixture', '--all-targets')
+          & cargo "+$toolchain" fmt --check
+          Assert-Native 'Formatting'
+          $gateLog = Join-Path $evidence 'windows-default-gate.txt'
+          & cargo "+$toolchain" test @common --test acceptance -- --test-threads=1 --color never 2>&1 | Tee-Object -FilePath $gateLog
+          Assert-Native 'Default gate test'
+          $gateText = Get-Content -LiteralPath $gateLog -Raw
+          if ($gateText -notmatch '(?m)^test default_gate_refuses_launch \.\.\. ok\r?$' -or
+              $gateText -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'Default unsupported test missing' }
+
+          & cargo "+$toolchain" build @common --features windows-fixture --bin awb-windows-fixture
+          Assert-Native 'Native fixed fixture link'
+          $binDir = Join-Path (Join-Path $target $arch) 'debug'
+          $fixture = Join-Path $binDir 'awb-windows-fixture.exe'
+          $supervisor = Join-Path $binDir 'awb-windows-supervisor.exe'
+          $fixtureHash = Hash-Sha256 $fixture
+          if ($fixtureHash -cnotmatch '^[0-9a-f]{64}$') { throw 'Bad fixture SHA256' }
+          $env:AWB_FIXED_FIXTURE_SHA256 = $fixtureHash
+          & cargo "+$toolchain" clippy @common @optIn -- -D warnings
+          Assert-Native 'Native strict lint'
+          & cargo "+$toolchain" build @common --features windows-fixture --bin awb-windows-supervisor
+          Assert-Native 'Native supervisor link'
+          & cargo "+$toolchain" test @common @optIn --no-run
+          Assert-Native 'Native test binary link'
+          if ((Hash-Sha256 $fixture) -cne $fixtureHash) { throw 'Fixture changed after build enrollment' }
+          $supervisorHash = Hash-Sha256 $supervisor
+
+          $testLog = Join-Path $evidence 'windows-opt-in-fixture-tests.txt'
+          & cargo "+$toolchain" test @common @optIn -- --test-threads=1 --color never 2>&1 | Tee-Object -FilePath $testLog
+          Assert-Native 'Native opt-in suite'
+          if ((Hash-Sha256 $fixture) -cne $fixtureHash -or (Hash-Sha256 $supervisor) -cne $supervisorHash) {
+            throw 'Compiled executable changed during acceptance'
+          }
+          # Enforce actual running of every named native test; neither skipped
+          # cfg paths nor ignored/filtered results count as a green Windows run.
+          $expected = @(
+            'cancel_running_tree',
+            'cancel_while_suspended_without_running_marker',
+            'failure_and_limits_no_success',
+            'hash_known_answer',
+            'normal_root_exit_stops_grandchild_and_closes_inherited_pipes',
+            'pre_cancel_and_tampered_fixture',
+            'success_exact_stdio',
+            'timed_out_tree_and_blocked_stdin',
+            'two_independent_supervisors'
+          ) | Sort-Object
+          $testText = Get-Content -LiteralPath $testLog -Raw
+          $actual = @([regex]::Matches($testText, '(?m)^test actual::([a-z0-9_]+) \.\.\. ok\r?$') | ForEach-Object { $_.Groups[1].Value } | Sort-Object)
+          if ($actual.Count -ne 9 -or @(Compare-Object $expected $actual).Count -ne 0 -or
+              $testText -notmatch '(?m)^test result: ok\. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;') {
+            throw 'Not all nine exact native fixture tests ran and passed'
+          }
+
+          $fixtureOut = Join-Path $evidence 'awb-windows-fixture.exe'
+          $supervisorOut = Join-Path $evidence 'awb-windows-supervisor.exe'
+          Copy-Item -LiteralPath $fixture -Destination $fixtureOut
+          Copy-Item -LiteralPath $supervisor -Destination $supervisorOut
+          if ((Hash-Sha256 $fixtureOut) -cne $fixtureHash -or (Hash-Sha256 $supervisorOut) -cne $supervisorHash) {
+            throw 'Evidence copy hash mismatch'
+          }
+          $rustDetail = @(& rustc "+$toolchain" --version --verbose)
+          Assert-Native 'Rust identity'
+          $tree = (& git rev-parse 'HEAD:experiments/awb-windows-owned-fixture').Trim()
+          Assert-Native 'Prototype tree identity'
+          [ordered]@{
+            scope = 'synthetic-fixture-only; no production Windows backend, real external agent, sandbox, user files or installer'
+            commit = $env:GITHUB_SHA
+            prototype_tree = $tree
+            run_id = $env:GITHUB_RUN_ID
+            run_attempt = $env:GITHUB_RUN_ATTEMPT
+            toolchain = $toolchain
+            rustc = $rustDetail
+            runner_os = $env:RUNNER_OS
+            os_version = [Environment]::OSVersion.VersionString
+            fixture_sha256 = $fixtureHash
+            supervisor_sha256 = $supervisorHash
+            default_gate_passed = 1
+            actual_windows_tests_passed = $actual
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'acceptance.json') -Encoding utf8
+          "artifact_dir=$evidence" >> $env:GITHUB_OUTPUT
+          "Native Windows fixed fixture only: Rust $toolchain, default gate 1/1, native opt-in tests 9/9. No real Agent or runtime enablement. Exact SHA $env:GITHUB_SHA." >> $env:GITHUB_STEP_SUMMARY
+          "Fixture SHA256: $fixtureHash" >> $env:GITHUB_STEP_SUMMARY
+          "Supervisor SHA256: $supervisorHash" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload tested standalone synthetic executables and evidence (not a release)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: awb-windows-synthetic-only-rust-${{ matrix.rust }}-${{ github.sha }}
+          path: ${{ steps.native.outputs.artifact_dir }}/*
+          if-no-files-found: error
+          retention-days: 7
