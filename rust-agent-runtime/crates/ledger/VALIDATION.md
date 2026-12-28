@@ -124,3 +124,100 @@ receipt suffix (including full-ring omitted newer independent reservation)
 and true oldest-prefix eviction. Exact pre-union v1 fixture plan, receipt
 hashes, and receipt-only replay remain byte-compatible. This runtime still
 runs only synthetic fixtures under trusted local supervision.
+
+## Windows private-storage groundwork — milestone B, ledger-only
+
+Exact published parent `09b93225f378a4ba2c983eccbf874271a58f590a` /
+tree `32ef99e80b85294b628ce63ddec036c856f43c16`. Linux Rust/Cargo 1.101.0,
+locked offline full ledger suite 51/51 PASS (1 unit + 22 durability + 13
+fanout + 9 fixed + 6 new storage-check cases). Strict Clippy `--all-targets
+-- -D warnings` and fmt check PASS. All original exact legacy snapshot,
+receipt, graph and recovery tests passed without stored-schema changes.
+
+The new portable tests verify exact callback order/actual open file handles,
+new-file emptiness, header seek reset, explicit close and successful disposable
+root removal, rejection before creating/opening or before initial/recovery
+CAS, rejection after actual durable CAS (observed committed revision/epoch,
+no usable Ledger returned), no automatic adoption of partial file, wrong
+expected workspace before recovery CAS, and sticky fence before activate and
+begin (no revision/receipt/permit/Running changes; explicit safe subsequent
+recovery preserves conservative Unknown and slot where activation happened).
+They use disposable synthetic SQLite data, no live Agent. Native Windows
+ACL/file-ID/sidecar/lock integration and real backend tests are pending the
+separately scoped private-store/hosted Windows QA gates; Linux portable checks
+are not evidence of Windows platform support. Later CAS guard integration is
+explicitly deferred rather than claimed by these checked open/create APIs.
+
+The Stage4 independent 6.3 conditional-GO report identified three corruption-
+only historical P2 checks (retained revoke/route generation receipt chronology,
+operation receipt owner-epoch chronology, historical enabled/revoked grant
+generation validation). They are explicitly deferred to a separately reviewed
+narrow round; this milestone makes no graph/receipt-validation expansion and
+no Windows runtime enablement.
+
+
+## Windows B independent-review P1 strict WAL correction
+
+Exact reviewed parent `f1c6d8025179320db08578ff14118ce8e81ef56f`
+/ tree `37875f99e366becd96cf996d014b22e4bb2f9fdf`. Rust/Cargo 1.101.0
+Linux, locked offline. New portable regressions on the unchanged old
+production files were actually RED (exit 101; 6 PASS / 4 FAIL):
+initial and recovery `AfterCommit` verifier refusal and fenced close each
+changed the main DB SHA256 on last-connection teardown, with no SQLite
+reopen before that assertion; a directory read error incorrectly returned
+ForeignStore instead of Storage. These matched the independent review.
+
+Strict checked connections now disable close and automatic WAL checkpoints
+before their first SQL/WAL access. Legacy entrypoints retain default close
+behavior; actual old fixed snapshot, receipt, graph and recovery tests
+passed. Full post-fix ledger suite 60/60 PASS, then final 16/16 storage tests
+PASS after two extra narrow checks (62 distinct final tests: 2 unit, 22
+durability, 13 fanout, 9 fixed, 16 storage). Final strict Clippy all targets
+and rustfmt check PASS. The unit test crosses 1000 committed WAL frames with
+unchanged primary DB bytes through close. Single connection rejection,
+fenced explicit close and Drop preserve exact main/WAL SHA256 and SHM
+existence before any reopening. A verified successful explicit TRUNCATE
+checkpoint is result-checked; denied pre-check, post-check uncertainty,
+actual reader-busy checkpoint and stale revision all fence without later
+implicit write or retry. Reopened rejection cases preserve the actual
+durable commit, original client/seq/dispatch/committed phase receipt with
+replayed=true, and conservative Unknown slot. Strict non-WAL header
+rejected before SQLite interprets an unexpected journal; legacy mode
+switch remains unchanged. Checked header open/read distinguish absence,
+short/foreign, and other I/O errors.
+
+The native bridge source integrates strict checked mode with the actual
+owner/root/DB pin, explicit guarded checkpoint before marker-last,
+physical file hashes on rejected initial/recovery and fenced close, and
+full original historical receipt comparisons. Native Windows evidence
+still requires the hosted CI on real native NTFS/SQLite. These portable
+tests do not prove Windows acceptance, future CAS guard coverage, or
+production execution. No live Agent, DSH, model or real workspace used.
+
+
+## Windows B second independent-review correction — rollback journal and unwind
+
+Exact independently reviewed parent `5b6f5f65c766ee99c5a6ffca9a8c4b8d896d2509`
+/ tree `c6ab0b9850e97c7713cf794e418f62db672b003f`. Actual old source portable
+regressions RED exit101: storage_checks 16 PASS / 2 FAIL. An authentic
+initialized WAL [2,2] main header beside an owned 4096-byte nonzero
+rollback journal trap caused SQLite to delete the trap before later
+`BeforeRecoveryCommit` verifier denial, despite no SQLite reopen for
+evidence. A caught trusted verifier panic left the old ledger unfenced.
+
+After correction full ledger suite 65/65 PASS (2 unit, 22 durability,
+13 fanout, 9 fixed, 19 storage), strict offline Clippy all targets and
+rustfmt check PASS. Strict checked recovery now refuses any pre-existing rollback journal,
+including empty file, directory, dangling symlink and canonical DB alias
+companion, without touching primary/WAL/journal bytes or opening SQLite.
+Genuine surviving WAL/SHM alone remains recoverable. Legacy mode and
+normal initialized checked schema transaction behavior are unchanged.
+Checkpoint begins fenced and uses direct Store revision checks while
+fenced; only complete verified success clears its own fence. Caught
+unwinds from both before and after callbacks keep status/receipt/retry
+blocked, with no implicit close checkpoint. The tests compare the observed
+raw physical bytes before any further SQLite access and recover the exact
+original historical receipt and conservative Unknown slot when applicable.
+No real workspace/model/Agent/DSH used; these portable tests and source
+corrections do not replace the separate native Windows CI or actual
+independent 6.3 review gate.

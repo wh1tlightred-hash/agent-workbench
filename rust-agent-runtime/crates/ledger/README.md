@@ -134,3 +134,70 @@ nonmutating preflights, not a permit. Actual reserve independently verifies
 generation and exact one-shot authority. Retained Reserve receipts also
 constitute the ordered suffix of appended run records across unrelated
 branches and client sequences, allowing only genuine oldest-prefix eviction.
+
+## Checked private-storage entrypoints (Windows storage milestone B)
+
+The new trusted Rust `Ledger::create_checked` and `Ledger::recover_checked`
+accept a short-lived platform verifier with `StorageCheckpoint` and the exact
+DB path. On initialization it sees `BeforeOpen`, the actual exclusive
+`CreatedDatabase(&File)` before SQLite, `BeforeInitialCommit` after schema/
+configuration, and `AfterCommit`. On recovery it sees `BeforeOpen`, the
+actual `OpenedHeader(&File)` before interpreting bytes, `BeforeRecoveryCommit`
+after exact stored/expected workspace/plan and state validation, and
+`AfterCommit`. A new DB must still be empty after the verifier returns;
+header reads start at offset zero. Checked recovery requires a pre-existing
+WAL-mode main header before opening SQLite, and distinguishes a missing
+path, short/foreign header and other storage I/O failures. A WAL header
+alone does not prevent SQLite hot rollback-journal handling on first access:
+checked recovery also requires the exact (and canonical) `-journal` path
+to be absent before SQLite opens. Any entry (even empty, non-regular or
+dangling) or indeterminate metadata result fails closed, without reading,
+repairing or deleting that companion. Genuine WAL/SHM material remains
+eligible for verified recovery. The private Windows verifier enforces the
+same rule at the live checkpoints; SQLite's transient journal during a
+new schema transaction is not a pre-existing recovery companion. The caller remains
+responsible for holding one actual OS owner lock, verified private root and
+the same pinned DB identity throughout. No verifier creates an ACL,
+authorizes a process or supplies inputs from IPC. Existing Linux/direct
+synthetic wrappers retain their original unguarded SQLite behavior and
+stored bytes.
+
+Checker denial is `Storage`, not a definitive business or authorization
+rejection. A failure after CAS may have committed the initial/recovered state;
+no Ledger, result or permit is returned. Never implicitly retry, repair/adopt
+or remove a partial workspace. The strict checked connection sets
+`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE` and disables `wal_autocheckpoint` before
+its first WAL access. A rejected check, fence, ordinary drop, or explicit
+close therefore never triggers SQLite's automatic close checkpoint; it
+does not imply that the previous CAS rolled back. Guarded recovery material
+may remain in WAL/SHM. This is a connection policy, not protection from an
+uncooperative process opening a different SQLite connection.
+
+A trusted owner can request `Ledger::checkpoint_checked` only on a current,
+unfenced strict store. It verifies the same path/root/DB identity/sidecars
+with `BeforeCheckpoint`, checks the current persisted revision, performs
+explicit TRUNCATE checkpoint (requires SQLite's complete success status
+`(0,0,0)`), then verifies `AfterCheckpoint` and current revision. The ledger fences
+before either callback and clears that operation's fence only after complete
+verified success. A trusted callback unwinding (even when the outer caller
+catches it), busy, partial, failed or post-check-denied result cannot leave
+a usable ledger, and there is no automatic retry. A pre-check denial does not start the
+checkpoint; a post-check denial is not proof no bytes changed. Strict mode
+requires the trusted runtime to schedule verified explicit checkpoints to
+limit WAL growth. A marker-last initializer must first successfully
+checkpoint under the same OS owner/private root/DB pin, explicitly
+`Ledger::close(self)` (reports SQLite close failure), reverify the DB and
+companions while still holding the guard, then publish the marker. An
+unrecognized/partial root is refused by the platform. No direct DB move,
+manual WAL deletion or automatic workspace publication is implemented.
+
+`fence_storage(&mut self)` sticks until the Ledger is discarded and a separate
+safe recovery is explicitly performed; it writes nothing to a suspect DB,
+denies checked status/receipts and mutations, and never permits a stale launch. For a strict checked connection, closing
+or dropping after fencing cannot trigger an implicit WAL checkpoint.
+Raw diagnostic getters are not authoritative after fencing. The checked
+entrypoints only verify the initialization/recovery boundary: subsequent
+reserve/activate/begin/settle CAS operations must be integrated with a verified
+owner/platform storage guard, including after CAS before releasing a token and
+before spawn. That runtime integration and native Windows ACL/NTFS acceptance
+are later gates, not claimed in this milestone. No real Agent or DSH execution.

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
+    fs::File,
     path::Path,
 };
 mod store;
@@ -1131,6 +1132,51 @@ pub struct LedgerView<'a> {
     pub plan_sha256: Option<&'a str>,
 }
 
+/// Checkpoints for a trusted, platform-specific storage/owner verifier during
+/// initialization, recovery and explicit checkpoint. The callback is ordinary
+/// trusted Rust, never an IPC operation. File borrows refer to the exact handle the Store opened;
+/// they are not launch authority and must not be retained across SQLite I/O.
+/// Later lease transitions still need the owning runtime's separate checks.
+#[derive(Clone, Copy)]
+pub enum StorageCheckpoint<'a> {
+    /// Before creating/opening the database path. The owner lock is already
+    /// held by the caller. Check absent/new vs existing as appropriate.
+    BeforeOpen,
+    /// Exclusive create_new succeeded; actual file handle before SQLite
+    /// interprets a path or creates its schema/companions.
+    CreatedDatabase(&'a File),
+    /// Actual existing database header handle, before any bytes are read or
+    /// interpreted and before SQLite opens/configures the database.
+    OpenedHeader(&'a File),
+    /// Store creation/configuration finished, but no initial snapshot CAS.
+    BeforeInitialCommit,
+    /// Store opened/configured/loaded and exact expected plan validated;
+    /// still before recovery commits a new owner epoch or phase.
+    BeforeRecoveryCommit,
+    /// CAS succeeded, but no usable Ledger is returned yet. Failure here is
+    /// a storage-uncertain result, *not* proof that the commit did not happen.
+    AfterCommit,
+    /// Before an explicit checked WAL checkpoint. Same live owner and
+    /// pinned DB/sidecars must be verified; no implicit checkpoint is used.
+    BeforeCheckpoint,
+    /// SQLite reported a complete explicit checkpoint. Reverify all paths
+    /// before accepting success; failure is uncertain, not rollback proof.
+    AfterCheckpoint,
+}
+fn storage_check(
+    check: &mut impl for<'a> FnMut(StorageCheckpoint<'a>, &Path) -> Result<()>,
+    checkpoint: StorageCheckpoint<'_>,
+    path: &Path,
+) -> Result<()> {
+    // A caller can record the phase for its own diagnosis. Never let a
+    // callback rejection look like a definitive business/approval rejection,
+    // especially after a successful commit. No partial Ledger is returned.
+    check(checkpoint, path).map_err(|_| Error::Storage)
+}
+fn unchecked_storage(_: StorageCheckpoint<'_>, _: &Path) -> Result<()> {
+    Ok(())
+}
+
 pub struct Ledger {
     store: Store,
     s: Snapshot,
@@ -1144,7 +1190,15 @@ impl Ledger {
         limits: Limits,
         grants: Vec<RouteGrant>,
     ) -> Result<Self> {
-        Self::create_inner(path, workspace, limits, grants, None)
+        Self::create_inner(
+            path,
+            workspace,
+            limits,
+            grants,
+            None,
+            false,
+            unchecked_storage,
+        )
     }
     pub fn create_with_plan(
         path: &Path,
@@ -1167,16 +1221,37 @@ impl Ledger {
             workspace,
             limits,
             grants,
-            Some(StoredPlan::new(plan)?),
+            Some(plan),
+            false,
+            unchecked_storage,
         )
+    }
+    /// Checked initialization for an owner-locked, verified private storage
+    /// root. Only a trusted embedding calls this. The checker is used at open
+    /// and initial snapshot boundaries; it is not retained for later CAS.
+    /// On any failure no Ledger/permit is returned. Interrupted roots/files
+    /// are deliberately preserved; do not adopt or delete them automatically.
+    /// This strict connection cannot implicitly checkpoint on close or Drop.
+    pub fn create_checked(
+        path: &Path,
+        workspace: &str,
+        limits: Limits,
+        grants: Vec<RouteGrant>,
+        plan: Option<ReviewPlan>,
+        check: impl for<'a> FnMut(StorageCheckpoint<'a>, &Path) -> Result<()>,
+    ) -> Result<Self> {
+        Self::create_inner(path, workspace, limits, grants, plan, true, check)
     }
     fn create_inner(
         path: &Path,
         workspace: &str,
         limits: Limits,
         grants: Vec<RouteGrant>,
-        plan: Option<StoredPlan>,
+        plan: Option<ReviewPlan>,
+        strict_checked: bool,
+        mut check: impl for<'a> FnMut(StorageCheckpoint<'a>, &Path) -> Result<()>,
     ) -> Result<Self> {
+        let plan = plan.map(StoredPlan::new).transpose()?;
         limits.validate()?;
         if !hex(workspace, 32)
             || grants.is_empty()
@@ -1200,8 +1275,11 @@ impl Ledger {
             receipts: vec![],
         };
         s.validate()?;
-        let mut store = Store::create(path)?;
+        storage_check(&mut check, StorageCheckpoint::BeforeOpen, path)?;
+        let mut store = Store::create_checked(path, strict_checked, &mut check)?;
+        storage_check(&mut check, StorageCheckpoint::BeforeInitialCommit, path)?;
         let revision = store.save(None, &s)?;
+        storage_check(&mut check, StorageCheckpoint::AfterCommit, path)?;
         Ok(Self {
             store,
             s,
@@ -1230,7 +1308,30 @@ impl Ledger {
         workspace: &str,
         expected_plan: Option<&ReviewPlan>,
     ) -> Result<Self> {
-        let mut store = Store::open(path)?;
+        Self::recover_inner(path, workspace, expected_plan, false, unchecked_storage)
+    }
+    /// Checked recovery for an owner-locked existing private storage root.
+    /// The exact expected plan/snapshot and platform checks must succeed
+    /// BEFORE recovery changes an owner epoch or any run phase. A failed
+    /// check after the CAS returns Storage (outcome uncertain), never a
+    /// usable Ledger, automatic retry or a reconstructed permit.
+    pub fn recover_checked(
+        path: &Path,
+        workspace: &str,
+        expected_plan: Option<&ReviewPlan>,
+        check: impl for<'a> FnMut(StorageCheckpoint<'a>, &Path) -> Result<()>,
+    ) -> Result<Self> {
+        Self::recover_inner(path, workspace, expected_plan, true, check)
+    }
+    fn recover_inner(
+        path: &Path,
+        workspace: &str,
+        expected_plan: Option<&ReviewPlan>,
+        strict_checked: bool,
+        mut check: impl for<'a> FnMut(StorageCheckpoint<'a>, &Path) -> Result<()>,
+    ) -> Result<Self> {
+        storage_check(&mut check, StorageCheckpoint::BeforeOpen, path)?;
+        let mut store = Store::open_checked(path, strict_checked, &mut check)?;
         let (revision, s) = store.load()?;
         if s.workspace != workspace {
             return Err(Error::Scope);
@@ -1241,13 +1342,78 @@ impl Ledger {
             return Err(Error::Dependency);
         }
         let s = s.recovered()?;
+        storage_check(&mut check, StorageCheckpoint::BeforeRecoveryCommit, path)?;
         let revision = store.save(Some(revision), &s)?;
+        storage_check(&mut check, StorageCheckpoint::AfterCommit, path)?;
         Ok(Self {
             store,
             s,
             revision,
             fenced: false,
         })
+    }
+    /// Explicit, guarded, complete WAL checkpoint for strict checked mode
+    /// ONLY. The trusted caller must hold the same live OS ownership and
+    /// pinned private root/database throughout, and verify all companion
+    /// paths before/after. Never call this on a fenced or suspect store.
+    /// A busy, failed or post-check rejection is storage-uncertain: fence,
+    /// return no successful flush, and never automatically retry.
+    ///
+    /// This is not a later-CAS verification mechanism or permission to
+    /// reconstruct a launch. Legacy unguarded stores retain their old
+    /// SQLite checkpoint behavior and do not accept this checked operation.
+    pub fn checkpoint_checked(
+        &mut self,
+        mut check: impl for<'a> FnMut(StorageCheckpoint<'a>, &Path) -> Result<()>,
+    ) -> Result<()> {
+        if !self.store.strict_checked() {
+            return Err(Error::Invalid);
+        }
+        if self.fenced {
+            return Err(Error::StaleRevision);
+        }
+        // Fail closed even if trusted callback panics and the embedding
+        // catches the unwind. Check current storage directly while fenced;
+        // only this complete successful operation may clear its own fence.
+        self.fence_storage();
+        let result = (|| {
+            storage_check(
+                &mut check,
+                StorageCheckpoint::BeforeCheckpoint,
+                self.store.path(),
+            )?;
+            self.store.check(self.revision)?;
+            self.store.checkpoint()?;
+            storage_check(
+                &mut check,
+                StorageCheckpoint::AfterCheckpoint,
+                self.store.path(),
+            )?;
+            self.store.check(self.revision)
+        })();
+        if result.is_err() {
+            return Err(Error::Storage);
+        }
+        self.fenced = false;
+        Ok(())
+    }
+    /// Consume and explicitly close the SQLite connection. Strict checked
+    /// stores NEVER checkpoint implicitly, even when fenced or rejected.
+    /// An owner wishing to flush should first run a successful
+    /// checkpoint_checked while the same lock/root/DB pin remain live, then
+    /// close, reverify, and only then publish a new root's marker.
+    /// This does not manually delete WAL or assert a filesystem outcome.
+    /// Legacy unguarded stores retain SQLite's default close behavior.
+    pub fn close(self) -> Result<()> {
+        self.store.close()
+    }
+    /// Sticky in-memory fence for a trusted owner's later failed storage
+    /// verification. Never attempt a durable write to an unverified path to
+    /// label it unsafe. All checked status/receipt/mutation paths fail closed;
+    /// the old durable intent is handled only by a later verified recovery.
+    /// Raw in-memory diagnostic getters are not authoritative after fencing.
+    pub fn fence_storage(&mut self) {
+        self.fenced = true;
     }
     pub fn status(&self) -> Result<LedgerView<'_>> {
         self.current()?;
@@ -1286,6 +1452,9 @@ impl Ledger {
         self.store.check(self.revision)
     }
     fn commit(&mut self, next: Snapshot) -> Result<()> {
+        if self.fenced {
+            return Err(Error::StaleRevision);
+        }
         match self.store.save(Some(self.revision), &next) {
             Ok(rev) => {
                 self.revision = rev;

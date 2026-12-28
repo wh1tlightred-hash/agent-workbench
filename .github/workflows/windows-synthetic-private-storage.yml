@@ -1,0 +1,204 @@
+name: Isolated Windows synthetic private-storage checks
+# Development experiment only. The default runtime remains unsupported on
+# Windows; these tests do not enable the connector, desktop, or real Agent.
+on:
+  push:
+    branches: [rust-rewrite]
+    paths:
+      - 'rust-agent-runtime/crates/windows-private-store/**'
+      - 'rust-agent-runtime/crates/ledger/**'
+      - '.github/workflows/windows-synthetic-private-storage.yml'
+permissions:
+  contents: read
+jobs:
+  default-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Exact checked-ledger and default-disabled private-store checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          for manifest in rust-agent-runtime/crates/ledger/Cargo.toml rust-agent-runtime/crates/windows-private-store/Cargo.toml; do
+            cargo +1.101.0 fetch --locked --manifest-path "$manifest"
+            cargo +1.101.0 fmt --manifest-path "$manifest" --check
+            cargo +1.101.0 clippy --manifest-path "$manifest" --locked --offline --all-features --all-targets -- -D warnings
+            log="$RUNNER_TEMP/$(basename "$(dirname "$manifest")")-linux.log"
+            cargo +1.101.0 test --manifest-path "$manifest" --locked --offline --all-features --all-targets -- --color never | tee "$log"
+            if [[ "$manifest" == */crates/ledger/Cargo.toml ]]; then
+              total="$(awk '/^test result: ok\./ {n+=$4} END {print n+0}' "$log")"
+              test "$total" = 66
+              for name in genuine_hot_rollback_journal_is_refused_before_sqlite_recovery preexisting_rollback_journal_in_valid_wal_store_is_refused_without_sqlite_reopen checkpoint_callback_panic_leaves_sticky_fence_even_if_trusted_caller_catches_unwind strict_wal_recovery_refuses_every_journal_entry_without_touching_wal_material; do
+                grep -Eq "^test ${name} \.\.\. ok$" "$log"
+              done
+              # Run the same exact crashing-child regression explicitly; an
+              # empty filter or ignored test cannot satisfy this gate.
+              hot_log="$RUNNER_TEMP/ledger-genuine-hot-journal-linux.log"
+              hot_name=genuine_hot_rollback_journal_is_refused_before_sqlite_recovery
+              cargo +1.101.0 test --manifest-path "$manifest" --locked --offline --test storage_checks -- --exact "$hot_name" --test-threads=1 --color never | tee "$hot_log"
+              grep -Eq "^test ${hot_name} \.\.\. ok$" "$hot_log"
+              grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$hot_log"
+            else
+              grep -Eq '^test unsupported_build_refuses_before_any_storage_api \.\.\. ok$' "$log"
+              grep -Eq '^test ledger_bridge_default_or_unsupported_fails_closed \.\.\. ok$' "$log"
+            fi
+          done
+  native-windows:
+    # Existing real contract/ledger/SQLite code uses modern Rust constructs;
+    # use its exact pinned current stable. Do not claim full runtime MSRV 1.85.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact checkout and pinned native Windows toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $head = (& git rev-parse HEAD).Trim()
+          if ($head -cne $env:GITHUB_SHA) { throw 'Unexpected checkout' }
+          & rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Toolchain install failed' }
+          $detail = @(& rustc +1.101.0 --version --verbose)
+          if ($LASTEXITCODE -ne 0 -or -not ($detail -contains 'host: x86_64-pc-windows-msvc')) { throw 'Expected native x64 MSVC host' }
+          $detail
+          foreach ($m in @('rust-agent-runtime/crates/ledger/Cargo.toml','rust-agent-runtime/crates/windows-private-store/Cargo.toml')) {
+            & cargo +1.101.0 fetch --locked --target x86_64-pc-windows-msvc --manifest-path $m
+            if ($LASTEXITCODE -ne 0) { throw 'Locked dependency fetch failed' }
+          }
+      - name: Actual native private ACL/path/artifact and checked SQLite bridge tests
+        id: native
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $arch = 'x86_64-pc-windows-msvc'
+          $manifest = 'rust-agent-runtime/crates/windows-private-store/Cargo.toml'
+          $common = @('--locked','--offline','--target',$arch)
+          $suffix = "$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $root = Join-Path $env:RUNNER_TEMP "awb-private-store-$suffix"
+          if (Test-Path -LiteralPath $root) { throw 'Expected fresh isolated runner directory' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $env:CARGO_TARGET_DIR = Join-Path $root 'target'
+          $evidence = Join-Path $root 'evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          function Assert-Native([string]$Label) {
+            if ($LASTEXITCODE -ne 0) { throw "$Label failed with exit $LASTEXITCODE" }
+          }
+          function Verify-Tests([string]$Log, [string[]]$Expected) {
+            $text = Get-Content -LiteralPath $Log -Raw
+            foreach ($t in $Expected) {
+              if ($text -notmatch ('(?m)^test (?:[a-zA-Z0-9_]+::)*' + [regex]::Escape($t) + ' \.\.\. ok\r?$')) { throw "Exact native test not observed: $t" }
+            }
+            if ($text -notmatch ('(?m)^test result: ok\. ' + $Expected.Count + ' passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;')) { throw 'Exact named native suite result not found' }
+          }
+          $ledger = 'rust-agent-runtime/crates/ledger/Cargo.toml'
+          & cargo +1.101.0 fmt --manifest-path $ledger --check
+          Assert-Native 'Ledger formatting'
+          & cargo +1.101.0 clippy --manifest-path $ledger @common --all-targets -- -D warnings
+          Assert-Native 'Ledger strict native Clippy'
+          $ledgerLog = Join-Path $evidence 'ledger-tests.txt'
+          & cargo +1.101.0 test --manifest-path $ledger @common --all-targets -- --test-threads=1 --color never 2>&1 | Tee-Object -FilePath $ledgerLog
+          Assert-Native 'Full native ledger tests'
+          $ledgerText = Get-Content -LiteralPath $ledgerLog -Raw
+          $total = 0
+          foreach ($m in [regex]::Matches($ledgerText,'(?m)^test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored;')) {
+            $total += [int]$m.Groups[1].Value
+          }
+          if ($total -ne 66) { throw "Expected 66 actual native portable ledger tests, got $total" }
+          foreach ($name in @('genuine_hot_rollback_journal_is_refused_before_sqlite_recovery','preexisting_rollback_journal_in_valid_wal_store_is_refused_without_sqlite_reopen','checkpoint_callback_panic_leaves_sticky_fence_even_if_trusted_caller_catches_unwind','strict_wal_recovery_refuses_every_journal_entry_without_touching_wal_material')) {
+            if ($ledgerText -notmatch ('(?m)^test ' + [regex]::Escape($name) + ' \.\.\. ok\r?$')) { throw "Exact strict recovery regression did not pass: $name" }
+          }
+
+          # Require the same actual crashing-child regression on the native
+          # Windows test executable, independently of full-suite counts.
+          $hotName = 'genuine_hot_rollback_journal_is_refused_before_sqlite_recovery'
+          $hotLog = Join-Path $evidence 'ledger-genuine-hot-journal.txt'
+          & cargo +1.101.0 test --manifest-path $ledger @common --test storage_checks -- --exact $hotName --test-threads=1 --color never 2>&1 | Tee-Object -FilePath $hotLog
+          Assert-Native 'Actual native genuine hot rollback-journal refusal'
+          $hotText = Get-Content -LiteralPath $hotLog -Raw
+          if ($hotText -notmatch ('(?m)^test ' + [regex]::Escape($hotName) + ' \.\.\. ok\r?$') -or $hotText -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'Exact genuine hot-journal regression did not run on Windows' }
+
+          & cargo +1.101.0 fmt --manifest-path $manifest --check
+          Assert-Native 'Private store formatting'
+          foreach ($d in @(
+            @{ target='default_gate'; name='unsupported_build_refuses_before_any_storage_api' },
+            @{ target='ledger_bridge'; name='ledger_bridge_default_or_unsupported_fails_closed' }
+          )) {
+            $log = Join-Path $evidence "$($d.target)-default.txt"
+            & cargo +1.101.0 test --manifest-path $manifest @common --test $d.target -- --test-threads=1 --color never 2>&1 | Tee-Object -FilePath $log
+            Assert-Native "$($d.target) native default disabled gate"
+            Verify-Tests $log @($d.name)
+          }
+          & cargo +1.101.0 clippy --manifest-path $manifest @common --features windows-private-store --all-targets -- -D warnings
+          Assert-Native 'Private store strict native Clippy'
+
+          # Invoke only real parent suites. Child entrypoints return without
+          # work in ordinary enumeration, so never count those as separate
+          # native tests. Each parent launches bounded exact self-test child
+          # processes with distinct tokens and tests only owned QA fixtures.
+          $storageLog = Join-Path $evidence 'native-private-storage.txt'
+          & cargo +1.101.0 test --manifest-path $manifest @common --features windows-private-store --test native_storage -- --exact native_storage_suite --test-threads=1 --nocapture --color never 2>&1 | Tee-Object -FilePath $storageLog
+          Assert-Native 'Actual native private storage child and parent'
+          $storageText = Get-Content -LiteralPath $storageLog -Raw
+          foreach ($marker in @('AWB_NATIVE_PRIVATE_STORE_CHILD_COMPLETED','AWB_NATIVE_PRIVATE_STORE_PARENT_COMPLETED')) {
+            if ($storageText -notmatch ([regex]::Escape($marker))) { throw "Actual native storage evidence missing $marker" }
+          }
+          if ($storageText -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'Exact native storage suite did not run' }
+          $bridgeLog = Join-Path $evidence 'native-private-ledger-bridge.txt'
+          & cargo +1.101.0 test --manifest-path $manifest @common --features windows-private-store --test ledger_bridge -- --exact native::checked_private_ledger_bridge --test-threads=1 --nocapture --color never 2>&1 | Tee-Object -FilePath $bridgeLog
+          Assert-Native 'Actual native checked ledger bridge and competing owner child'
+          $bridgeText = Get-Content -LiteralPath $bridgeLog -Raw
+          foreach ($marker in @('AWB_NATIVE_COMPETITOR_LOCK_BUSY','AWB_NATIVE_LEDGER_BRIDGE_COMPLETED','AWB_NATIVE_LEDGER_PARENT_COMPLETED','AWB_NATIVE_GUARDED_CHECKPOINT_COMPLETED','AWB_NATIVE_FENCED_CLOSE_PRESERVED')) {
+            if ($bridgeText -notmatch ([regex]::Escape($marker))) { throw "Actual native bridge evidence missing $marker" }
+          }
+          if ($bridgeText -notmatch '(?m)^test result: ok\. 1 passed; 0 failed; 0 ignored;') { throw 'Exact native ledger bridge parent suite did not run' }
+          if ([regex]::Matches($bridgeText,'AWB_NATIVE_REJECTED_CHECKPOINT_PRESERVED').Count -lt 2) { throw 'Actual initial/recovery checkpoint rejection preservation evidence missing' }
+          # Do not equate a successful parent suite on a limited runner token
+          # with testing mismatched TokenOwner. Count explicit actual denial
+          # and unavailable branches separately. Upload evidence first; an
+          # unavailable-only runner fails the separate acceptance gate below.
+          $ownerEvidence = $storageText + "`n" + $bridgeText
+          $ownerDenied = [regex]::Matches($ownerEvidence,'AWB_NATIVE_OWNER_MISMATCH_DENIED').Count
+          $ownerUnavailable = [regex]::Matches($ownerEvidence,'AWB_NATIVE_OWNER_MISMATCH_UNAVAILABLE').Count
+          if (($ownerDenied + $ownerUnavailable) -eq 0) { throw 'TokenOwner branch evidence missing' }
+          $ownerVerified = $ownerDenied -gt 0
+          [ordered]@{
+            scope = 'isolated native private storage/checked SQLite only; no executor, desktop, provider or release'
+            commit = $env:GITHUB_SHA
+            toolchain = '1.101.0'
+            native_portable_ledger_tests = $total
+            native_default_disabled_gates = 2
+            native_genuine_hot_journal_regression = 'exact_child_exit_and_recovery_copy_passed'
+            actual_native_parent_suites = @('native_storage_suite','native::checked_private_ledger_bridge')
+            token_owner_mismatch_gate = $(if ($ownerVerified) { 'actual_denial_verified' } else { 'not_covered' })
+            token_owner_denial_observations = $ownerDenied
+            token_owner_unavailable_observations = $ownerUnavailable
+            note = 'Child scopes/TokenOwner branch evidence in exact logs. No global ACL/account adjustment.'
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $evidence 'acceptance.json') -Encoding utf8
+          "artifact_dir=$evidence" >> $env:GITHUB_OUTPUT
+          "owner_mismatch_verified=$($ownerVerified.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          "TokenOwner mismatched default owner: actual denied observations=$ownerDenied, unavailable observations=$ownerUnavailable. No claim for unavailable observations." >> $env:GITHUB_STEP_SUMMARY
+          'Checked private storage experiment only: portable ledger tests, 2 default-off gates, actual isolated native storage and SQLite-owner parent suites. Runtime remains disabled.' >> $env:GITHUB_STEP_SUMMARY
+      - name: Upload exact isolated storage evidence (no user workspace)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: isolated-windows-private-storage-test-only-${{ github.sha }}
+          path: ${{ steps.native.outputs.artifact_dir }}/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Require actual TokenOwner mismatch-denial coverage
+        if: ${{ steps.native.outputs.owner_mismatch_verified != 'true' }}
+        shell: pwsh
+        run: throw 'TokenOwner mismatch denial was not exercised by this hosted runner; gate incomplete; see artifact. No runtime enablement.'
