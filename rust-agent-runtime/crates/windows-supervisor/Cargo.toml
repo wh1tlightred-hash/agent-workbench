@@ -1,0 +1,32 @@
+[package]
+name = "awb-windows-synthetic-supervisor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[features]
+windows-supervisor = ["dep:windows-sys", "dep:awb-windows-supervisor-protocol"]
+windows-qa-fixture = ["windows-supervisor"]
+windows-supervisor-test-host = ["windows-supervisor"]
+
+[target.'cfg(windows)'.dependencies]
+awb-windows-supervisor-protocol = { path = "../windows-supervisor-protocol", optional = true }
+windows-sys = { version = "=0.61.2", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Console"] }
+
+[dev-dependencies]
+awb-windows-supervisor-protocol = { path = "../windows-supervisor-protocol" }
+
+[[bin]]
+name = "awb-win-synthetic-supervisor"
+path = "src/main.rs"
+
+[[bin]]
+name = "awb-win-supervisor-adversarial-fixture"
+path = "src/bin/adversarial_fixture.rs"
+required-features = ["windows-qa-fixture"]
+
+[[bin]]
+name = "awb-win-supervisor-death-driver"
+path = "src/parent_death_driver.rs"
+required-features = ["windows-qa-fixture", "windows-supervisor-test-host"]
