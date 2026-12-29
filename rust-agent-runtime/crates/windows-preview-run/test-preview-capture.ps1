@@ -42,6 +42,16 @@ $count=0
 function Demand($ok,[string]$name) {
   if ($ok -isnot [bool] -or !$ok) {throw "Real controlled-process regression: $name"}; $script:count++
 }
+function Demand-Capture($ok,[string]$name,$r) {
+  if ($ok -isnot [bool] -or !$ok) {
+    if (Test-CaptureEnvelope $r) {
+      $code=if ($null -eq $r.Code) {'unavailable'} else {[string]$r.Code}
+      Write-Host "DIAGNOSTIC S1 controlled capture exit=$code failed=$($r.CaptureFailed) fault=$($r.CaptureFault) termination=$($r.Termination) stdout_chars=$($r.Out.Length) stderr_chars=$($r.Err.Length)"
+    } else {Write-Host 'DIAGNOSTIC S1 controlled capture envelope invalid'}
+  }
+  Demand $ok $name
+}
+
 function Probe([string]$mode,[int]$run=60000,[int]$drain=5000) {
   Invoke-BoundedPreviewProcess (Self-Path) @('-NoLogo','-NoProfile','-NonInteractive','-File',$PSCommandPath,'-Child',$mode,'-Proof',$dir) $run $drain 5000
 }
@@ -50,29 +60,29 @@ $dir=Join-Path ([IO.Path]::GetTempPath()) ('awb-s1-capture-'+[guid]::NewGuid().T
 [IO.Directory]::CreateDirectory($dir)|Out-Null
 try {
   $r=Probe 'both'
-  Demand ((Test-CompleteCapture $r) -and $r.Code -eq 23 -and $r.Out -ceq 'A' -and $r.Err -ceq 'B') 'real nonzero exit/two channels'
+  Demand-Capture ((Test-CompleteCapture $r) -and $r.Code -eq 23 -and $r.Out -ceq 'A' -and $r.Err -ceq 'B') 'real nonzero exit/two channels' $r
   $r=Probe 'at-limit'
-  Demand ((Test-CompleteCapture $r) -and $r.Code -eq 11 -and $r.Out -ceq ('A'*65536) -and $r.Err -ceq ('A'*65536)) 'both channels concurrently at exact ceiling'
+  Demand-Capture ((Test-CompleteCapture $r) -and $r.Code -eq 11 -and $r.Out -ceq ('A'*65536) -and $r.Err -ceq ('A'*65536)) 'both channels concurrently at exact ceiling' $r
   foreach ($row in @(@('over-out','stdout_limit'),@('over-err','stderr_limit'))) {
     $r=Probe $row[0]
-    Demand ((Is-Failure $r $row[1]) -and (Test-Integer $r.Code) -and $r.Termination -cin @('exited','kill_reaped')) $row[1]
+    Demand-Capture ((Is-Failure $r $row[1]) -and (Test-Integer $r.Code) -and $r.Termination -cin @('exited','kill_reaped')) $row[1] $r
   }
   foreach ($row in @(@('bad-out','stdout_encoding',14),@('bad-err','stderr_encoding',15))) {
     $r=Probe $row[0]
-    Demand ((Is-Failure $r $row[1]) -and $r.Code -eq $row[2] -and $r.Termination -ceq 'exited') $row[1]
+    Demand-Capture ((Is-Failure $r $row[1]) -and $r.Code -eq $row[2] -and $r.Termination -ceq 'exited') $row[1] $r
   }
   $r=Invoke-BoundedPreviewProcess (Join-Path $dir 'absent-preview-executable') @() 5000 100 500
-  Demand ((Is-Failure $r 'launch') -and $null -eq $r.Code -and $r.Termination -ceq 'not_started') 'known launch failure without invented exit'
+  Demand-Capture ((Is-Failure $r 'launch') -and $null -eq $r.Code -and $r.Termination -ceq 'not_started') 'known launch failure without invented exit' $r
   $watch=[Diagnostics.Stopwatch]::StartNew(); $r=Probe 'slow' 5000 100
-  Demand ((Is-Failure $r 'timeout') -and (Test-Integer $r.Code) -and $r.Termination -ceq 'kill_reaped' -and $watch.ElapsedMilliseconds -lt 15000) 'deadline plus bounded reap'
+  Demand-Capture ((Is-Failure $r 'timeout') -and (Test-Integer $r.Code) -and $r.Termination -ceq 'kill_reaped' -and $watch.ElapsedMilliseconds -lt 15000) 'deadline plus bounded reap' $r
   $childId=[int][IO.File]::ReadAllText((Join-Path $dir 'root.pid'))
   $alive=$false
   try {$cp=[Diagnostics.Process]::GetProcessById($childId);try {$alive=!$cp.HasExited} finally {$cp.Dispose()}} catch [ArgumentException] {}
   Demand (!$alive) 'timed-out direct child is no longer live'
   try {
     $r=Probe 'exit-with-writers' 20000 120
-    Demand ((Is-Failure $r 'pipe_timeout') -and $r.Code -eq 27 -and $r.Termination -ceq 'exited' -and
-            [IO.File]::Exists((Join-Path $dir 'held')) -and ![IO.File]::Exists((Join-Path $dir 'done'))) 'held writer cannot lose observed root exit or block reader'
+    Demand-Capture ((Is-Failure $r 'pipe_timeout') -and $r.Code -eq 27 -and $r.Termination -ceq 'exited' -and
+            [IO.File]::Exists((Join-Path $dir 'held')) -and ![IO.File]::Exists((Join-Path $dir 'done'))) 'held writer cannot lose observed root exit or block reader' $r
   } finally {
     [IO.File]::WriteAllText((Join-Path $dir 'release'),'stop')
     $watch=[Diagnostics.Stopwatch]::StartNew()

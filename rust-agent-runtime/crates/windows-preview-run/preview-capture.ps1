@@ -31,7 +31,7 @@ function Invoke-BoundedPreviewProcess([string]$file,[string[]]$argList,
       if ($seenExit -ge 0 -and $clock.ElapsedMilliseconds-$seenExit -ge $drainMs) {$result.CaptureFault='pipe_timeout';throw 'Pipe drain deadline'}
       $result.CaptureFault='process_io'
       if ($seenExit -lt 0 -and $p.HasExited) {
-        if (!$p.WaitForExit(0)) {throw 'Exit state changed'}
+        # HasExited is the observation; independently wait for both EOFs.
         $seenExit=$clock.ElapsedMilliseconds; $result.Code=$p.ExitCode; $result.Termination='exited'
       }
       for ($i=0;$i -lt 2;$i++) {
@@ -56,12 +56,15 @@ function Invoke-BoundedPreviewProcess([string]$file,[string[]]$argList,
     if ($started) {
       $requested=$false
       try {
-        if (!$p.HasExited) {
+        if ($p.HasExited) {
+          # The root's exit already occurred. No second wait may invalidate it.
+          $result.Code=$p.ExitCode; $result.Termination='exited'
+        } else {
           try {$p.Kill($true); $requested=$true} catch {} # Can race natural exit.
-        }
-        if ($p.WaitForExit($reapMs)) {
-          $result.Code=$p.ExitCode
-          $result.Termination=if ($requested) {'kill_reaped'} else {'exited'}
+          if ($p.WaitForExit($reapMs) -or $p.HasExited) {
+            $result.Code=$p.ExitCode
+            $result.Termination=if ($requested) {'kill_reaped'} else {'exited'}
+          }
         }
       } catch {} # No observed exit => Code stays null and termination unconfirmed.
     }
