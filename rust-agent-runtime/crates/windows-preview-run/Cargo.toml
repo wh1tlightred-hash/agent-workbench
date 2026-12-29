@@ -1,0 +1,25 @@
+[package]
+name = "awb-windows-preview-run"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+publish = false
+
+[features]
+default = []
+# Single deliberate failure of the final checked checkpoint on disposable native QA only.
+checkpoint-refusal-fixture = ["windows-pair-preview"]
+windows-pair-preview = ["dep:agent-workbench", "dep:awb-agent-contract", "dep:awb-durable-agent-ledger","dep:awb-synthetic-agent-cli","dep:awb-windows-private-store","dep:getrandom","dep:serde_json"]
+
+[target.'cfg(windows)'.dependencies]
+agent-workbench = { path = "../../../rust-workbench", optional = true }
+awb-agent-contract = { path = "../contract", optional = true }
+awb-durable-agent-ledger = { path = "../ledger", optional = true }
+awb-synthetic-agent-cli = { path = "../connector", features = ["windows-pair-preview"], optional = true }
+awb-windows-private-store = { path = "../windows-private-store", features = ["windows-private-store"], optional = true }
+getrandom = { version = "=0.4.4", optional = true }
+serde_json = { version = "=1.0.157", optional = true }
+
+[[bin]]
+name = "awb-win-preview-run"
+path = "src/main.rs"

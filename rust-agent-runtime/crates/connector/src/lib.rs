@@ -30,6 +30,10 @@ use std::{
 };
 
 mod dag;
+#[cfg(any(test, all(windows, feature = "windows-pair-preview")))]
+mod pair_evidence;
+#[cfg(all(windows, feature = "windows-pair-preview"))]
+pub mod windows_pair;
 use dag::expected_artifact_text;
 pub use dag::{
     FixtureRoute, RESULT_ARTIFACT_NAME, REVIEW_FAIL_MARKER, ReviewReason, ReviewVerdict, Verdict,
@@ -82,6 +86,8 @@ pub enum ConnectorError {
     OutputLimit,
     DiagnosticLimit,
     Protocol,
+    /// The event-line JSON parser encountered malformed JSON, not a transport failure.
+    MalformedEventJson,
     CleanupUnconfirmed,
 }
 impl fmt::Display for ConnectorError {
@@ -281,7 +287,12 @@ impl SyntheticConnector {
                 // Invalid framing/unsupported event must poison the already
                 // admitted gate even if it had previously seen a final event.
                 let _ = run.worker.push_line(b"");
-                return Err(error);
+                // Preserve this general synthetic connector's existing error
+                // contract. Only the dedicated pair exposes the finer evidence.
+                return Err(match error {
+                    ConnectorError::MalformedEventJson => ConnectorError::Protocol,
+                    other => other,
+                });
             }
         }
         check_signal(cancel, deadline)?;
@@ -413,6 +424,15 @@ struct ValidatedOutput {
     artifact: Option<VerifiedArtifactOutput>,
     review: Option<ReviewVerdict>,
 }
+fn decode_event_line(line: &[u8]) -> Result<AgentEvent> {
+    serde_json::from_slice(line).map_err(|error| {
+        if error.is_syntax() || error.is_eof() {
+            ConnectorError::MalformedEventJson
+        } else {
+            ConnectorError::Protocol
+        }
+    })
+}
 fn parse_events(
     worker: &mut SyntheticWorker,
     bytes: &[u8],
@@ -435,8 +455,7 @@ fn parse_events(
         if line.is_empty() || line.len() > MAX_LINE {
             return Err(ConnectorError::Protocol);
         }
-        let event: AgentEvent =
-            serde_json::from_slice(line).map_err(|_| ConnectorError::Protocol)?;
+        let event = decode_event_line(line)?;
         // Only this distinct worker route can declare one exact artifact;
         // review/legacy routes have no artifact declaration capability.
         // The shared gate owns identity, sequence, capability and ordering.

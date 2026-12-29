@@ -343,10 +343,110 @@ async function noWriteWithoutStorageOrLocks(code){
     await tab.close();
   }
 }
+
+// Run the entire production app against the same DOM fixture, but mock only
+// the native controlled-run v1 IPC. This is not a native/real-CLI test.
+async function controlledRunMock(code) {
+  const R="a".repeat(32), W="b".repeat(32), V="c".repeat(32);
+  const WD="d".repeat(64), VD="e".repeat(64), key="awb-controlled-run-pending-v1";
+  const stage=(id,state,output=null,artifactDigest=null)=>({id,state,output,artifactDigest});
+  const run=(phase,worker=null,reviewer=null)=>({id:R,brief:"中文简报",phase,worker,reviewer,note:null});
+  const state=(revision,mode="local_cli",run=null,allowedActions=[])=>({version:1,revision,mode,run,allowedActions,
+    supportedRoles:mode==="unavailable"?[]:["worker","reviewer"],reason:mode==="unavailable"?"runtime_not_connected":null});
+  const unavailable=state("v1.offline","unavailable"), ready=state("1","local_cli",null,["start_worker"]);
+  const running=state("2","local_cli",run("running",stage(W,"running")),["cancel"]);
+  const worker=stage(W,"succeeded","<img src=x onerror=alert(1)>",WD);
+  const handoff=state("4","local_cli",run("awaiting_handoff",worker),["handoff","cancel"]);
+  const reviewing=state("5","local_cli",run("running",worker,stage(V,"running")),["cancel"]);
+  const reviewer=stage(V,"succeeded","复核通过",VD);
+  const awaiting=state("6","local_cli",run("awaiting_acceptance",worker,reviewer),["accept","request_changes"]);
+  const accepted=state("7","local_cli",run("accepted",worker,reviewer),["start_worker"]);
+  const storage=new Storage(), calls=[];
+  let current=unavailable, response=null, rejection=null, confirmation=true, missing=false;
+  async function nativeDoc() {
+    const document=domFromHtml(html), events=new Map(), get=document.getElementById;
+    let tick;
+    const window={
+      location:{protocol:"https:",hostname:"tauri.localhost",reload(){}},localStorage:storage,sessionStorage:new Storage(),crypto,
+      confirm:()=>confirmation,addEventListener(n,f){events.set(n,f);},
+      __TAURI__:{core:{async invoke(cmd,args) {
+        if(cmd==="state")return {workspace_instance:instance,team_version:1,goals:[],approvals:[],events:[],team:[]};
+        if(cmd==="workbench_run_status"){
+          assert.deepEqual(clone(args),{request:{version:1}});
+          if(missing)throw Error("not allowed");
+          return clone(current);
+        }
+        assert(["workbench_run_start","workbench_run_cancel","workbench_run_decide"].includes(cmd),cmd);
+        calls.push({cmd,args:clone(args)});
+        if(response){current=response;response=null;}
+        if(rejection){const code=rejection;rejection=null;throw {code};}
+        return clone(current);
+      }}}
+    };
+    vm.runInContext(code,vm.createContext({window,document,navigator:{},TextEncoder,AbortController,TypeError,
+      setTimeout,clearTimeout,setInterval:f=>{tick=f;return 1;},clearInterval:()=>{tick=null;},
+      fetch(){throw Error("unexpected HTTP")}}),{filename:"production-app.js",timeout:2000});
+    await until(()=>!get("run-refresh").disabled&&!get("refresh").disabled,"Native UI did not settle");
+    const refresh=async()=>{await get("run-refresh").fire("click");await until(()=>!get("run-refresh").disabled,"read pending");};
+    const set=async value=>{current=value;await refresh();};
+    const click=async(id,n)=>{get("run-"+id).fire(id==="form"?"submit":"click");await until(()=>calls.length===n&&!get("run-refresh").disabled,"typed write did not settle");};
+    const input=value=>{get("run-brief").value=value;get("run-brief").fire("input");};
+    const disabled=()=>{for(const id of ["start","handoff","accept","changes","cancel"])assert(get("run-"+id).disabled,id);};
+    return {get,refresh,set,click,input,disabled,poll:()=>tick(),close:()=>events.get("pagehide")?.({persisted:false})};
+  }
+  let d=await nativeDoc();
+  try {
+    assert.equal(d.get("run-mode").textContent,"尚未开放");
+    d.disabled(); d.get("run-form").fire("submit");assert.equal(calls.length,0);
+    missing=true;await d.refresh();d.disabled();missing=false;
+    await d.set({...ready,allowedActions:["start_worker","extra"]});d.disabled();
+    await d.set({...ready,mode:"synthetic"});assert.match(d.get("run-mode").textContent,/非真实/);
+    await d.set(ready);d.input("汉".repeat(400));assert(d.get("run-start").disabled);
+    d.input("中文简报");assert(!d.get("run-start").disabled);
+    confirmation=false;d.get("run-form").fire("submit");assert.equal(calls.length,0);confirmation=true;
+    response=running;await d.click("form",1);assert(!d.get("run-cancel").disabled);
+    const exact=(index,command,expected)=>{
+      const c=calls[index];assert.equal(c.cmd,"workbench_run_"+command);
+      const {requestId,...rest}=c.args.request;assert.match(requestId,/^[0-9a-f]{32}$/);
+      assert.deepEqual(rest,{version:1,...expected});return requestId;
+    };
+    const first=exact(0,"start",{expectedRevision:"1",role:"worker",brief:"中文简报"});
+    await d.set(state("3","local_cli",run("awaiting_handoff",stage(W,"succeeded","无摘要")),["handoff"]));
+    assert(d.get("run-handoff").disabled);
+    await d.set({...handoff,run:run("awaiting_handoff",stage(W,"succeeded",null,WD))});assert(d.get("run-handoff").disabled);
+    await d.set({...handoff,supportedRoles:["worker"]});assert(d.get("run-handoff").disabled);
+    await d.set(handoff);assert(!d.get("run-handoff").disabled);
+    assert(descendants(d.get("run-artifacts")).some(e=>e.tagName==="PRE"&&e.textContent===worker.output));
+    assert(!descendants(d.get("run-artifacts")).some(e=>e.tagName==="IMG"));
+    response=reviewing;await d.click("handoff",2);
+    const second=exact(1,"decide",{expectedRevision:"4",decision:"handoff",runId:R,workerArtifact:WD,reviewerArtifact:null});
+    assert(d.get("run-accept").disabled);
+    await d.set(awaiting);assert(!d.get("run-accept").disabled);
+    response=accepted;await d.click("accept",3);
+    const third=exact(2,"decide",{expectedRevision:"6",decision:"accept",runId:R,workerArtifact:WD,reviewerArtifact:VD});
+    assert.equal(new Set([first,second,third]).size,3);
+    assert.equal(d.get("run-phase").textContent,"验收通过");assert.equal(storage.getItem(key),null);
+    await d.set(running);
+    response=state("8","local_cli",run("cancelled",stage(W,"cancelled")),["start_worker"]);
+    await d.click("cancel",4);exact(3,"cancel",{expectedRevision:"2",runId:R});
+    await d.set(ready);d.input("中文简报");rejection="action_not_allowed";
+    await d.click("form",5);assert.equal(storage.getItem(key),null);assert(!d.get("run-start").disabled);
+    rejection="state_unknown";await d.click("form",6);d.disabled();
+    assert.deepEqual(Object.keys(JSON.parse(storage.getItem(key))).sort(),["action","expectedRevision","requestId"]);
+    assert(d.get("run-acknowledge").hidden);
+    d.close();d=await nativeDoc();d.disabled();d.poll();
+    await until(()=>!d.get("run-refresh").disabled,"poll did not settle");assert.equal(calls.length,6);
+    await d.set(running);assert(!d.get("run-acknowledge").hidden);
+    d.disabled();d.get("run-acknowledge").fire("click");
+    assert(!d.get("run-cancel").disabled);assert.equal(calls.length,6);assert.equal(storage.getItem(key),null);
+  }finally{d.close();}
+  console.log("PASS: controlled-run v1 actual app.js / mock DOM+IPC: disabled, proof/revision gates, consent, UTF-8, exact approval & cancel, typed rejection, unknown reload no resend");
+}
 const mode=process.argv[2]??"--repaired";
 const source=process.argv[3]??path.join(here,"../web/app.js");
 const html=readFileSync(process.argv[4]??path.join(path.dirname(source),"index.html"),"utf8");
 const code=readFileSync(source,"utf8");
+if(mode==="--controlled-run"){await controlledRunMock(code);process.exit(0);}
 const r=await sequentialClone(code);
 if(mode==="--expect-vulnerable"){
   assert.deepEqual(r,{sameId:true,sameSeq:true,replayed:true,goalCount:1,posts:2});

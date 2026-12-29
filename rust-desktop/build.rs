@@ -25,6 +25,10 @@ fn main() {
                 "edit_milestone",
                 "execution_command",
                 "mutation_receipt",
+                "workbench_run_status",
+                "workbench_run_start",
+                "workbench_run_cancel",
+                "workbench_run_decide",
             ]))
             .windows_attributes(
                 tauri_build::WindowsAttributes::new().window_icon_path("icons/icon.ico"),

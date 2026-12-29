@@ -13,7 +13,18 @@ serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 ring = "=0.17.14"
 
+[features]
+default = []
+windows-pair-preview = ["dep:awb-windows-private-store","dep:awb-windows-supervisor-protocol","dep:awb-windows-synthetic-supervisor","dep:getrandom"]
+
+[target.'cfg(windows)'.dependencies]
+awb-windows-private-store = { path = "../windows-private-store", features = ["windows-private-store"], optional = true }
+awb-windows-supervisor-protocol = { path = "../windows-supervisor-protocol", optional = true }
+awb-windows-synthetic-supervisor = { path = "../windows-supervisor", features = ["windows-supervisor-test-host"], optional = true }
+getrandom = { version = "=0.4.4", optional = true }
+
 [dev-dependencies]
+awb-windows-supervisor-protocol = { path = "../windows-supervisor-protocol" }
 getrandom = "=0.4.4"
 
 [[bin]]

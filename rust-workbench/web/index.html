@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f1f5fa">
-  <meta name="description" content="Agent Workbench Rust 本地演示工作台">
+  <meta name="description" content="Agent Workbench Rust 本地协作工作台">
   <title>Agent Workbench · Rust</title>
   <link rel="stylesheet" href="./styles.css">
   <script defer src="./app.js"></script>
@@ -27,7 +27,7 @@
       <a href="#main">概览</a><a href="#workflow">任务依赖</a><a href="#team">协作团队</a><a href="#milestones">项目计划</a><a href="#approvals">审批中心</a><a href="#events">事件记录</a>
     </nav>
     <section class="goals-block" aria-labelledby="goals-heading">
-      <div class="side-heading"><h2 id="goals-heading">目标</h2><span id="goal-count" class="count">—</span></div>
+      <div class="side-heading"><h2 id="goals-heading">演示目标</h2><span id="goal-count" class="count">—</span></div>
       <form id="goal-form">
         <label class="sr-only" for="goal-title">新目标名称</label>
         <input type="text" id="goal-title" name="title" minlength="1" maxlength="160" placeholder="输入新目标名称" required autocomplete="off">
@@ -43,7 +43,7 @@
       </form>
       <div id="goal-list" class="goal-list" aria-label="已创建的目标"><p class="muted">正在连接工作台…</p></div>
     </section>
-    <div class="sidebar-bottom"><span class="badge neutral">本地演示</span><p class="muted">此版本模拟协作流程，不会连接真实模型或产生模型费用。</p></div>
+    <div class="sidebar-bottom"><span class="badge neutral">本地演示</span><p class="muted">此侧栏属于离线演示，与受控运行相互独立。</p></div>
   </aside>
   <main id="main" tabindex="-1">
     <header class="topbar">
@@ -55,10 +55,50 @@
     </header>
     <div class="page">
       <section class="intro" aria-label="工作台简介">
-        <div><p class="eyebrow">AGENT OPERATIONS</p><h1>协作工作台</h1><p>定义目标，观察团队执行与依赖，核对审批和工作记录。</p></div>
-        <div class="demo-tag"><strong>演示运行</strong><span>本地固定流程 · 无真实模型调用</span></div>
+        <div><p class="eyebrow">AGENT OPERATIONS</p><h1>协作工作台</h1><p>安排执行与复核，检查产物，由你决定是否验收。</p></div>
+        <div class="demo-tag"><strong>桌面预览</strong><span>仅开放当前原生后端明确支持的能力</span></div>
       </section>
       <div class="notice" id="notice" role="status" aria-live="polite" hidden></div>
+      <section class="card run-panel" aria-labelledby="run-heading">
+        <div class="run-header">
+          <div><p class="eyebrow">CONTROLLED RUN</p><h2 id="run-heading">受控协作运行</h2></div>
+          <div class="run-status"><span class="badge neutral" id="run-mode">不可用</span><button class="btn compact" type="button" id="run-refresh" disabled>核对运行状态</button></div>
+        </div>
+        <p class="run-message" id="run-message" role="status" aria-live="polite">正在确认桌面运行能力。未确认前不会发送任务。</p>
+        <ol class="run-steps" aria-label="协作步骤">
+          <li><span class="run-number">01</span><strong>执行 Worker</strong><span class="badge neutral" id="run-worker-step">待派工</span></li>
+          <li><span class="run-number">02</span><strong>复核 Reviewer</strong><span class="badge neutral" id="run-reviewer-step">待交接</span></li>
+          <li><span class="run-number">03</span><strong>人工验收</strong><span class="badge neutral" id="run-acceptance-step">待验收</span></li>
+        </ol>
+        <div class="run-grid">
+          <div class="run-compose">
+            <form id="run-form">
+              <label for="run-brief" class="form-label">任务简报</label>
+              <textarea id="run-brief" rows="4" maxlength="1024" placeholder="清楚描述任务及验收要求" aria-describedby="run-brief-help" disabled></textarea>
+              <p class="muted" id="run-brief-help">最多 1024 UTF-8 字节。当前预览仅允许本机后端支持的 Worker → Reviewer 流程。</p>
+              <button class="btn primary" type="submit" id="run-start" disabled>派给 Worker</button>
+            </form>
+            <div id="run-current" hidden>
+              <div class="run-current-header"><h3>当前运行</h3><span class="badge neutral" id="run-phase">—</span></div>
+              <p class="run-brief" id="run-current-brief"></p>
+              <p class="muted" id="run-current-note" hidden></p>
+              <div class="actions">
+                <button class="btn primary" id="run-handoff" type="button" disabled>交给 Reviewer</button>
+                <button class="btn primary" id="run-accept" type="button" disabled>通过验收</button>
+                <button class="btn" id="run-changes" type="button" disabled>要求修改</button>
+                <button class="btn danger" id="run-cancel" type="button" disabled>取消运行</button>
+              </div>
+            </div>
+            <button class="btn compact" id="run-acknowledge" type="button" hidden disabled>已核对，解锁新操作</button>
+          </div>
+          <div class="run-evidence" aria-label="只读产物">
+            <h3>产物与审查</h3>
+            <p class="muted">产物来自后端。交接和验收绑定当前产物摘要及版本。</p>
+            <div id="run-artifacts" class="run-artifacts"><p class="empty">暂无产物。</p></div>
+          </div>
+        </div>
+      </section>
+      <div class="demo-divider"><span class="badge neutral">独立离线演示</span><p>以下为本地模拟数据，不调用外部 Agent，不产生模型费用。</p></div>
       <section class="metrics" id="metrics" aria-label="运行总览"></section>
       <section class="card editor-panel" id="team-editor" aria-labelledby="team-editor-title" hidden>
         <div class="card-heading"><div><p class="eyebrow">TEAM CONFIGURATION</p><h2 id="team-editor-title" tabindex="-1">编辑演示团队</h2></div><span class="badge neutral">仅 Demo</span></div>
@@ -123,7 +163,7 @@
           </section>
         </div>
       </div>
-      <footer class="footer"><span>Agent Workbench / Rust prototype</span><span>状态来自本地服务 · 不上传模型</span></footer>
+      <footer class="footer"><span>Agent Workbench / Rust preview</span><span>演示与受控运行独立 · 状态以原生后端为准</span></footer>
     </div>
   </main>
   <noscript>此工作台需要启用 JavaScript。</noscript>

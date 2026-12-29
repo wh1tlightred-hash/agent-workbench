@@ -12,7 +12,11 @@
     "allow-configure-team",
     "allow-edit-milestone",
     "allow-execution-command",
-    "allow-mutation-receipt"
+    "allow-mutation-receipt",
+    "allow-workbench-run-status",
+    "allow-workbench-run-start",
+    "allow-workbench-run-cancel",
+    "allow-workbench-run-decide"
   ],
   "platforms": ["windows"]
 }

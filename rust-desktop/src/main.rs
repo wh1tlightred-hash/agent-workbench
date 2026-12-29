@@ -2,6 +2,8 @@
 // Linux/macOS builds are only for headless actor tests, never a web server.
 #[cfg(any(windows, test))]
 mod actor;
+#[cfg(any(windows, test))]
+mod run_v1;
 
 // The only accepted top-level document in the native Windows build.
 // Tauri's custom protocol is intercepted by WebView2 (no TCP listener).
@@ -20,6 +22,12 @@ fn bundled_main_url(url: &str) -> bool {
             fragment,
             Some("main" | "workflow" | "team" | "milestones" | "approvals" | "events")
         ))
+}
+
+// Both checks are required: another window may load the same local document.
+#[cfg(any(windows, test))]
+fn bundled_main_document(label: &str, url: Option<&str>) -> bool {
+    label == "main" && url.is_some_and(bundled_main_url)
 }
 
 // The sole startup override accepts an opaque QA identifier, never a path.
@@ -93,23 +101,57 @@ fn native_run_result(
 
 #[cfg(windows)]
 mod native {
-    use super::{QaId, bundled_main_url, native_run_result, parse_qa_id};
+    use super::{QaId, bundled_main_document, bundled_main_url, native_run_result, parse_qa_id};
     use crate::actor::{Actor, BridgeError, Operation, ShutdownStatus, ensure_plain_directory};
+    use crate::run_v1::{self, Endpoint};
     use agent_workbench::service::MutationRoute;
     use serde_json::Value;
     use std::sync::{Arc, OnceLock};
     use tauri::{
         AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow,
+        ipc::{InvokeBody, Request},
         webview::{NewWindowResponse, PermissionResponse, WebviewWindowBuilder},
     };
 
     fn require_main(window: &WebviewWindow) -> Result<(), BridgeError> {
-        if window.label() != "main" || !window.url().is_ok_and(|url| bundled_main_url(url.as_str()))
-        {
+        let url = window.url().ok();
+        if !bundled_main_document(window.label(), url.as_ref().map(|url| url.as_str())) {
             return Err(BridgeError::new(403, "当前窗口无权访问本地工作台。"));
         }
         Ok(())
     }
+    // These four bindings never go through the offline demo/store actor. Use the
+    // entire envelope so missing/extra fields and raw payloads fail uniformly.
+    fn run_v1_command(
+        window: WebviewWindow,
+        ipc: Request<'_>,
+        endpoint: Endpoint,
+    ) -> run_v1::Reply {
+        let main = require_main(&window).is_ok();
+        let json = match ipc.body() {
+            InvokeBody::Json(value) => Some(value),
+            _ => None,
+        };
+        run_v1::handle(endpoint, main, json)
+    }
+
+    #[tauri::command]
+    fn workbench_run_status(window: WebviewWindow, ipc: Request<'_>) -> run_v1::Reply {
+        run_v1_command(window, ipc, Endpoint::Status)
+    }
+    #[tauri::command]
+    fn workbench_run_start(window: WebviewWindow, ipc: Request<'_>) -> run_v1::Reply {
+        run_v1_command(window, ipc, Endpoint::Start)
+    }
+    #[tauri::command]
+    fn workbench_run_cancel(window: WebviewWindow, ipc: Request<'_>) -> run_v1::Reply {
+        run_v1_command(window, ipc, Endpoint::Cancel)
+    }
+    #[tauri::command]
+    fn workbench_run_decide(window: WebviewWindow, ipc: Request<'_>) -> run_v1::Reply {
+        run_v1_command(window, ipc, Endpoint::Decide)
+    }
+
     async fn mutate(
         window: WebviewWindow,
         actor: State<'_, Actor>,
@@ -332,7 +374,11 @@ mod native {
                 configure_team,
                 edit_milestone,
                 execution_command,
-                mutation_receipt
+                mutation_receipt,
+                workbench_run_status,
+                workbench_run_start,
+                workbench_run_cancel,
+                workbench_run_decide
             ])
             .setup(move |app| {
                 let _ = setup_result.set(initialize_preview(app.handle(), qa_id.as_ref()));
@@ -399,7 +445,7 @@ fn main() {
 mod navigation_tests {
     use super::{
         actor::{BridgeError, ShutdownStatus},
-        bundled_main_url, exit_result, native_run_result, parse_qa_id,
+        bundled_main_document, bundled_main_url, exit_result, native_run_result, parse_qa_id,
     };
     #[test]
     fn qa_id_is_not_a_path_or_extra_arguments() {
@@ -482,7 +528,11 @@ mod navigation_tests {
                 "allow-configure-team",
                 "allow-edit-milestone",
                 "allow-execution-command",
-                "allow-mutation-receipt"
+                "allow-mutation-receipt",
+                "allow-workbench-run-status",
+                "allow-workbench-run-start",
+                "allow-workbench-run-cancel",
+                "allow-workbench-run-decide"
             ])
         );
         let cfg: serde_json::Value =
@@ -499,6 +549,38 @@ mod navigation_tests {
         assert!(csp.contains("frame-src 'none'"));
         assert!(csp.contains("connect-src ipc: https://ipc.localhost"));
         assert!(!csp.contains("unsafe-eval"));
+    }
+    #[test]
+    fn native_run_commands_require_the_main_local_document() {
+        use super::run_v1::{Endpoint, Error, handle};
+        let req = serde_json::json!({"request":{"version":1}});
+        for (label, url, allowed) in [
+            (
+                "main",
+                Some("https://tauri.localhost/index.html#main"),
+                true,
+            ),
+            ("main", Some("https://tauri.localhost/"), true),
+            ("other", Some("https://tauri.localhost/"), false),
+            ("main", Some("https://example.com/"), false),
+            (
+                "main",
+                Some("https://tauri.localhost/index.html#unknown"),
+                false,
+            ),
+            ("main", None, false),
+        ] {
+            let reply = handle(
+                Endpoint::Status,
+                bundled_main_document(label, url),
+                Some(&req),
+            );
+            if allowed {
+                assert!(reply.is_ok());
+            } else {
+                assert_eq!(reply.unwrap_err(), Error::ActionNotAllowed);
+            }
+        }
     }
     #[test]
     fn exact_navigation_allowlist() {

@@ -963,6 +963,237 @@
     lockControls();
   }
 
+
+  // Controlled-run v1 is a separate, native-only facade. No fallback to the
+  // synthetic goal/demo commands, no arbitrary IPC, no execution on a poll.
+  const RUN_COMMANDS = Object.freeze({
+    status: "workbench_run_status", start: "workbench_run_start",
+    cancel: "workbench_run_cancel", decide: "workbench_run_decide"
+  });
+  const RUN_ACTIONS = ["start_worker", "handoff", "accept", "request_changes", "cancel"];
+  const RUN_STATES = ["queued", "running", "succeeded", "failed", "cancelled", "unknown"];
+  const RUN_PHASES = [...RUN_STATES, "awaiting_handoff", "awaiting_acceptance", "accepted", "changes_requested"];
+  const RUN_LABELS = {
+    succeeded: ["已完成", "done"], unknown: ["状态未知", "pending"],
+    awaiting_handoff: ["等待交接", "pending"], awaiting_acceptance: ["等待验收", "pending"],
+    accepted: ["验收通过", "done"], changes_requested: ["要求修改", "pending"]
+  };
+  const RUN_PENDING_KEY = "awb-controlled-run-pending-v1";
+  const runIdValid = v => typeof v === "string" && /^[0-9a-f]{32}$/.test(v);
+  const digestValid = v => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+  const revisionValid = v => typeof v === "string" && /^[A-Za-z0-9._:-]{1,96}$/.test(v);
+  const boundedText = (v, max) => typeof v === "string" && new TextEncoder().encode(v).length <= max;
+  const validBrief = v => boundedText(v,1024) && !!v.trim() && !/[\x00-\x08\x0b-\x1f\x7f-\x9f\uD800-\uDFFF]/u.test(v);
+  const textOrNull = (v, max) => v === null || boundedText(v,max);
+  const enumList = (v, values) => Array.isArray(v) && v.length <= values.length &&
+    v.every(x => values.includes(x)) && new Set(v).size === v.length;
+  let runState = null, lastRunState = null, runReading = false, runSending = false;
+  let runEpoch = 0, runReadAgain = false, runFingerprint = "", runPending = null, runStorageError = false;
+  let runFeedback = "";
+  let runMessage = native ? "正在确认桌面运行能力。未确认前不会发送任务。" : "当前为浏览器离线演示；受控运行仅通过支持该能力的原生桌面接口开放。";
+  function runStageValid(v) {
+    return v === null || (v && typeof v === "object" && runIdValid(v.id) &&
+      RUN_STATES.includes(v.state) && textOrNull(v.output,8192) &&
+      (v.artifactDigest === null || digestValid(v.artifactDigest)));
+  }
+  function validateRunState(v) {
+    if (!v || v.version !== 1 || !revisionValid(v.revision) ||
+      !["unavailable","synthetic","local_cli"].includes(v.mode) ||
+      !enumList(v.supportedRoles,["worker","reviewer"]) || !enumList(v.allowedActions,RUN_ACTIONS) ||
+      !textOrNull(v.reason,8192) || (v.run !== null && (!v.run || !runIdValid(v.run.id) ||
+      !validBrief(v.run.brief) || !RUN_PHASES.includes(v.run.phase) ||
+      !runStageValid(v.run.worker) || !runStageValid(v.run.reviewer) || !textOrNull(v.run.note,8192))) ||
+      (v.mode === "unavailable" && (v.run !== null || v.allowedActions.length || v.supportedRoles.length))) {
+      throw new Error("unsupported controlled-run response");
+    }
+    return v;
+  }
+  function readPendingRun() {
+    if (!native) return;
+    try {
+      const raw = window.localStorage.getItem(RUN_PENDING_KEY);
+      if (raw === null) return;
+      const v = JSON.parse(raw);
+      if (!v || !runIdValid(v.requestId) || !revisionValid(v.expectedRevision) ||
+        !RUN_ACTIONS.includes(v.action)) throw new Error("invalid run request metadata");
+      runPending = v;
+    } catch (_) { runStorageError = true; }
+  }
+  function savePendingRun(v) {
+    // Only the request identity and revision survive navigation, never brief or artifacts.
+    try {
+      if (v === null) window.localStorage.removeItem(RUN_PENDING_KEY);
+      else window.localStorage.setItem(RUN_PENDING_KEY,JSON.stringify(v));
+      runPending = v;
+    } catch (_) { runStorageError = true; throw new Error("run request marker unavailable"); }
+  }
+  async function invokeRunAction(method, request) {
+    const core = window.__TAURI__?.core;
+    if (!native || typeof core?.invoke !== "function" || !Object.hasOwn(RUN_COMMANDS,method)) throw new Error("no controlled-run IPC");
+    let timeout;
+    try {
+      return validateRunState(await Promise.race([
+        Promise.resolve().then(() => core.invoke(RUN_COMMANDS[method],{request:{version:1,...request}})),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error("run IPC timeout")),8000); })
+      ]));
+    } finally { clearTimeout(timeout); }
+  }
+  function runAllowed(action) {
+    if (!native || pageClosed || runStorageError || runPending || runSending || !runState ||
+      runState.mode === "unavailable" || !runState.allowedActions.includes(action)) return false;
+    const r = runState.run;
+    const hasWorker = runState.supportedRoles.includes("worker");
+    const hasReviewer = runState.supportedRoles.includes("reviewer");
+    const proof = stage => stage?.state === "succeeded" && digestValid(stage.artifactDigest) && stage.output !== null;
+    if (action === "start_worker") return hasWorker && hasReviewer && (!r || ["accepted","changes_requested","cancelled","failed"].includes(r.phase));
+    if (action === "handoff") return hasWorker && hasReviewer && r?.phase === "awaiting_handoff" && proof(r.worker) && r.reviewer === null;
+    if (action === "accept" || action === "request_changes")
+      return hasWorker && hasReviewer && r?.phase === "awaiting_acceptance" && proof(r.worker) && proof(r.reviewer);
+    return action === "cancel" && !!r && ["queued","running","awaiting_handoff","awaiting_acceptance"].includes(r.phase);
+  }
+  const setText = (id,v) => { const el = $(id); if (el.textContent !== v) el.textContent = v; };
+  function runBadge(id,state,fallback) {
+    const row = RUN_LABELS[state] || (state ? stateLabel(state) : [fallback,"neutral"]);
+    setText(id,row[0]); $(id).className = "badge " + row[1];
+  }
+  function renderRun() {
+    const displayed = runState || lastRunState;
+    const r = displayed?.run;
+    const mode = runState?.mode;
+    const label = mode === "local_cli" ? "本机 CLI" : mode === "synthetic" ? "合成预览 · 非真实" : mode === "unavailable" ? "尚未开放" : "不可用";
+    setText("run-mode",label); $("run-mode").className = "badge " + (mode === "local_cli" ? "running" : "neutral");
+    let message = runMessage;
+    if (runState) {
+      if (mode === "unavailable") message = runState.reason === "runtime_not_connected" ?
+        "本版本尚未连接受控运行后端。只能使用下方离线演示，不会派发真实任务。" : "后端未开放运行能力。" + (runState.reason ? " " + runState.reason : "");
+      if (mode === "synthetic") message = "当前后端仅支持合成运行，不会调用外部 Agent，也不代表真实协作验收通过。";
+      if (mode === "local_cli") message = "运行将使用本机已授权的 CLI，可能消耗该 Agent 的额度。启动、交接前请确认。";
+    }
+    if (runSending) message = "正在取得原生后端回执。不是任务已完成；无需重复点击。";
+    else if (runStorageError) message = "无法可靠保存本地请求身份。所有受控写操作已停用，可核对状态。";
+    else if (runPending) message = "上一操作结果尚未确认，不会自动重发。请核对当前后端状态。" +
+      (runState && runState.mode !== "unavailable" && runPending.expectedRevision !== runState.revision ? " 状态版本已变化；核对后可手动解锁新操作。" : " 尚不能安全解锁新操作。");
+    else if (runState?.run?.phase === "unknown") message = "执行结果未知。不会自动重跑；请核对原生状态。";
+    else if (runFeedback) message = runFeedback + " " + message;
+    if (displayed && !runState) message += " 下方为最后一次读取记录，可能已过时。";
+    setText("run-message",message);
+    $("run-message").className = "run-message" + (!runState || runPending || runStorageError || r?.phase === "unknown" ? " warning" : "");
+    const fingerprint = JSON.stringify(displayed);
+    if (fingerprint !== runFingerprint) {
+      runFingerprint = fingerprint;
+      $("run-current").hidden = !r;
+      runBadge("run-worker-step",r?.worker?.state,"待派工");
+      runBadge("run-reviewer-step",r?.reviewer?.state,"待交接");
+      runBadge("run-acceptance-step",["awaiting_acceptance","accepted","changes_requested"].includes(r?.phase) ? r.phase : null,"待验收");
+      runBadge("run-phase",r?.phase,"—");
+      if (r?.phase === "succeeded") setText("run-phase","执行成功 · 未验收");
+      setText("run-current-brief",r?.brief ?? "");
+      setText("run-current-note",r?.note ?? ""); $("run-current-note").hidden = !r?.note;
+      const showArtifact = (stage,name) => {
+        if (!stage) return null;
+        // Artifact text is data, not HTML, and is never used as execution input.
+        const [label, cls] = RUN_LABELS[stage.state] || stateLabel(stage.state);
+        const article = add(dom("article","run-artifact"),add(dom("div","run-current-header"),dom("h3","",name),dom("span","badge " + cls,label)));
+        if (stage.artifactDigest !== null) add(article,dom("p","muted","SHA-256 " + stage.artifactDigest));
+        if (stage.output !== null) {
+          const output = dom("pre","",stage.output);
+          output.setAttribute("tabindex","0");
+          output.setAttribute("aria-label",name + "内容");
+          add(article,output);
+        }
+        else add(article,dom("p","muted","暂无输出。"));
+        return article;
+      };
+      const artifacts = [showArtifact(r?.worker,"Worker · 执行产物"),showArtifact(r?.reviewer,"Reviewer · 审查产物")].filter(Boolean);
+      replace($("run-artifacts"),...(artifacts.length ? artifacts : [blank("暂无产物。")]));
+    }
+    $("run-refresh").disabled = !native || runReading || pageClosed;
+    $("run-brief").disabled = !runAllowed("start_worker");
+    $("run-start").disabled = $("run-brief").disabled || !validBrief($("run-brief").value.trim());
+    [["handoff","run-handoff"],["accept","run-accept"],["request_changes","run-changes"],["cancel","run-cancel"]]
+      .forEach(([action,id]) => { $(id).disabled = !runAllowed(action); });
+    const mayAcknowledge = !!runPending && !!runState && !runSending && !runStorageError &&
+      runState.mode !== "unavailable" && runState.revision !== runPending.expectedRevision;
+    $("run-acknowledge").hidden = !mayAcknowledge;
+    $("run-acknowledge").disabled = !mayAcknowledge;
+  }
+  async function refreshRun() {
+    if (!native || pageClosed) return;
+    if (runSending || runReading) { runReadAgain = true; return; }
+    runReading = true; runReadAgain = false;
+    const epoch = runEpoch;
+    renderRun();
+    try {
+      const state = await invokeRunAction("status",{});
+      if (epoch === runEpoch && !pageClosed) runState = lastRunState = state;
+    } catch (_) {
+      if (epoch === runEpoch && !pageClosed) {
+        runState = null; runMessage = "尚未取得有效的受控运行状态。写操作已停用，请核对状态或重新打开桌面工作台。";
+      }
+    } finally {
+      runReading = false;
+      if (!pageClosed) { renderRun(); if (runReadAgain) refreshRun(); }
+    }
+  }
+  async function sendRun(action) {
+    const brief = $("run-brief").value.trim();
+    if (!runAllowed(action) || (action === "start_worker" && !validBrief(brief))) return;
+    const state = runState, r = state.run;
+    if (state.mode === "local_cli" && ["start_worker","handoff"].includes(action) &&
+      !window.confirm("确认将任务交给本机 CLI？可能消耗 Agent 额度。")) return;
+    // A confirmation dialog is synchronous; nevertheless recheck the exact snapshot.
+    if (runState !== state || !runAllowed(action)) return;
+    let request;
+    try { request = {requestId:randomClientId(),expectedRevision:state.revision}; }
+    catch (_) { runStorageError = true; renderRun(); return; }
+    let method;
+    if (action === "start_worker") { method = "start"; Object.assign(request,{role:"worker",brief}); }
+    else if (action === "cancel") { method = "cancel"; Object.assign(request,{runId:r.id}); }
+    else {
+      method = "decide";
+      Object.assign(request,{runId:r.id,decision:action,workerArtifact:r.worker.artifactDigest,
+        reviewerArtifact:action === "handoff" ? null : r.reviewer.artifactDigest});
+    }
+    try { savePendingRun({requestId:request.requestId,expectedRevision:request.expectedRevision,action}); }
+    catch (_) { renderRun(); return; }
+    ++runEpoch; runSending = true; runFeedback = ""; renderRun();
+    try {
+      const current = await invokeRunAction(method,request);
+      if (current.revision === state.revision) throw new Error("run revision not advanced");
+      if (!pageClosed) {
+        // Render only the host's returned state, not a success synthesized from the click.
+        runState = lastRunState = current;
+        savePendingRun(null);
+        if (action === "start_worker" && $("run-brief").value.trim() === brief) $("run-brief").value = "";
+      }
+    } catch (error) {
+      // v1 facade guarantees these four typed rejections happen before any
+      // dispatch/mutation. Conflict/unknown/transport/timeout do not prove it.
+      if (!pageClosed && ["unavailable","invalid_request","stale_revision","action_not_allowed"].includes(error?.code)) {
+        try { savePendingRun(null); runFeedback = "本次请求被后端明确拒绝，未执行。已重新读取状态。"; } catch (_) {}
+      }
+      runState = null;
+      runMessage = "受控运行请求未确认，不会自动重发。";
+    } finally {
+      runSending = false;
+      if (!pageClosed) { renderRun(); refreshRun(); }
+    }
+  }
+  readPendingRun();
+  $("run-form").addEventListener("submit",event => {event.preventDefault(); sendRun("start_worker");});
+  $("run-brief").addEventListener("input",renderRun);
+  $("run-refresh").addEventListener("click",refreshRun);
+  [["handoff","run-handoff"],["accept","run-accept"],["request_changes","run-changes"],["cancel","run-cancel"]]
+    .forEach(([action,id]) => $(id).addEventListener("click",() => sendRun(action)));
+  $("run-acknowledge").addEventListener("click",() => {
+    if ($("run-acknowledge").disabled || !runPending || !runState) return;
+    if (!window.confirm("已核对当前运行状态？旧请求不会重发；仅允许新的明确操作。")) return;
+    try { savePendingRun(null); } catch (_) {}
+    renderRun();
+  });
+  renderRun();
+  if (native) refreshRun();
+
   $("goal-form").addEventListener("submit", event => {
     event.preventDefault();
     const input = $("goal-title");
@@ -1032,7 +1263,12 @@
   render();
   refresh(true);
   // Only refresh while the tab is active. Never re-submit any mutation.
-  timer = setInterval(() => { if (!document.hidden && !busy) refresh(true); }, 8000);
+  timer = setInterval(() => {
+    if (!document.hidden) {
+      if (!busy) refresh(true);
+      if (native) refreshRun();
+    }
+  }, 8000);
   window.addEventListener("pagehide",()=>{
     pageClosed=true;clientReady=false;clearInterval(timer);
     if(clientLease){clientLease.release();clientLease=null;}
