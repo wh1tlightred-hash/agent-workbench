@@ -11,10 +11,25 @@ $PSNativeCommandUseErrorActionPreference = $true
 $arch='x86_64-pc-windows-msvc'
 $tool='+1.101.0'
 if ((& rustc $tool -vV) -notcontains "host: $arch") {throw 'Native x64 MSVC required'}
+if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
+  # Descendant created by the exact test-only driver must still satisfy the
+  # owner policy. This is read-only; the native storage API checks it again.
+  $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+  $threadIdentity=[Security.Principal.WindowsIdentity]::GetCurrent($true)
+  try {
+    if ($null -ne $threadIdentity -or $null -eq $identity.Owner -or !$identity.Owner.Equals($identity.User)) {throw 'Hosted native script owner context refused'}
+  } finally {
+    $identity.Dispose()
+    if ($null -ne $threadIdentity) {$threadIdentity.Dispose()}
+  }
+  Write-Host 'PASS S1 hosted native script owner context'
+}
+
 $base='rust-agent-runtime/crates'
 $m="$base/windows-preview-run/Cargo.toml"
 $c="$base/connector/Cargo.toml"
 $a="$base/windows-supervisor/Cargo.toml"
+$private="$base/windows-private-store/Cargo.toml"
 $target=Join-Path ([IO.Path]::GetTempPath()) ("awb-pair-check-"+[guid]::NewGuid().ToString('N'))
 $bundle=Join-Path $target 'bundle'
 [IO.Directory]::CreateDirectory($bundle) | Out-Null
@@ -109,7 +124,14 @@ try {
   & (Join-Path $PSScriptRoot 'test-preview-capture.ps1')
   & (Join-Path $PSScriptRoot 'test-strict-evidence.ps1')
   $env:AWB_FIXED_MOCK_AGENT_SHA256=$null; $env:AWB_FIXED_WIN_SUPERVISOR_SHA256=$null
-  foreach($manifest in @($m,$a,$c)){& cargo $tool fetch --locked --manifest-path $manifest --target $arch; if($LASTEXITCODE){throw 'Dependency fetch failed'}}
+  foreach($manifest in @($m,$a,$c,$private)){& cargo $tool fetch --locked --manifest-path $manifest --target $arch; if($LASTEXITCODE){throw 'Dependency fetch failed'}}
+  # Test-only diagnostics under the checked child owner, separate random
+  # empty private base. This never replaces the real enrolled pair gate.
+  if ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') {
+    $env:CARGO_TARGET_DIR=Join-Path $target 'base-probe'
+    & cargo $tool test --locked --offline --target $arch --manifest-path $private --features windows-private-store --lib -- --ignored --exact win::hosted_base_acl_probe --test-threads=1 --nocapture --color never
+    if($LASTEXITCODE){throw 'Hosted base ACL stage probe failed'}
+  }
   Build-Target $m 'awb-win-preview-run' 'default' $null
   Assert-Unsupported (Built 'awb-win-preview-run') @('--run-synthetic-pair') 'off'
   Build-Target $c 'awb-mock-agent' 'fixture' $null

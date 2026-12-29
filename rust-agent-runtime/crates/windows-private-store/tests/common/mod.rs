@@ -168,7 +168,9 @@ fn try_alternate_owner(t: &OwnedHandle, user: PSID) -> bool {
 /// supplies its own unique TokenId. A distinct child token is required even
 /// if its default owner already matches. The original owner is normalized to
 /// the current TokenUser for subsequent isolated synthetic files only.
-pub fn set_test_token_owner() {
+/// Returns true only after an actual strict mismatched-owner refusal; false
+/// retains the original unavailable diagnostic for standalone B tests.
+pub fn set_test_token_owner() -> bool {
     let parent = std::env::var(PARENT_TOKEN_ID_ENV)
         .expect("test-owner setup requires an isolated self-test child");
     let current = test_token_id();
@@ -183,7 +185,7 @@ pub fn set_test_token_owner() {
         user_used,
     );
     let (_owner_buffer, _, original) = owner_sid(&read);
-    if !equal(user, original) {
+    let denied = if !equal(user, original) {
         // Actual elevated/default-group-owner runner case; prove strict source
         // policy refuses before adjusting ONLY this isolated test token.
         mismatched_default_owner_denied();
@@ -198,6 +200,7 @@ pub fn set_test_token_owner() {
             "test child owner normalization failed: {}",
             std::io::Error::last_os_error()
         );
+        true
     } else if let Ok(adjust) = token(TOKEN_QUERY | TOKEN_ADJUST_DEFAULT) {
         assert!(
             token_id_from(&adjust) == current,
@@ -214,18 +217,84 @@ pub fn set_test_token_owner() {
                 "restore test child user owner failed: {}",
                 std::io::Error::last_os_error()
             );
+            true
         } else {
             eprintln!(
                 "AWB_NATIVE_OWNER_MISMATCH_UNAVAILABLE: test token already user-owned; no alternate owner-capable group."
             );
+            false
         }
     } else {
         eprintln!("AWB_NATIVE_OWNER_MISMATCH_UNAVAILABLE: default-owner adjustment unavailable.");
-    }
+        false
+    };
     let (_final_buffer, _, final_owner) = owner_sid(&read);
     assert!(
         equal(user, final_owner),
         "test child TokenOwner must equal TokenUser"
     );
     eprintln!("AWB_NATIVE_TEST_OWNER_EQUALS_USER");
+    denied
+}
+
+// Read-only observation reused by the separate hosted preview QA harness.
+// Preserve the complete owner/user bytes privately to compare the original
+// parent before and after sacrificial children; never print SIDs or TokenId.
+#[allow(dead_code)]
+#[derive(PartialEq, Eq)]
+pub struct TestTokenContext {
+    token_id: String,
+    owner: Vec<u8>,
+    user: Vec<u8>,
+}
+#[allow(dead_code)]
+impl TestTokenContext {
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+    pub fn owner_equals_user(&self) -> bool {
+        self.owner == self.user
+    }
+    pub fn same_user_as(&self, other: &Self) -> bool {
+        self.user == other.user
+    }
+}
+#[allow(dead_code)]
+pub fn checked_test_token_context() -> TestTokenContext {
+    use windows_sys::Win32::{
+        Foundation::ERROR_NO_TOKEN,
+        System::Threading::{GetCurrentThread, OpenThreadToken},
+    };
+    let mut handle: HANDLE = null_mut();
+    // SAFETY: live pseudo handle and writable output; query only.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut handle) } != 0 {
+        // SAFETY: successful query returned an owned handle.
+        drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+        panic!("hosted QA refuses an impersonation token");
+    }
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(ERROR_NO_TOKEN as i32),
+        "hosted QA thread token query refused"
+    );
+    let t = token(TOKEN_QUERY).expect("hosted QA process token query");
+    let (u, used) = query(&t, TokenUser);
+    assert!(used >= size_of::<TOKEN_USER>());
+    // SAFETY: initialized, aligned header in the bounded token query.
+    let user = checked_sid(
+        unsafe { (*u.as_ptr().cast::<TOKEN_USER>()).User.Sid },
+        &u,
+        used,
+    );
+    let (_owner_buffer, _, owner) = owner_sid(&t);
+    // SAFETY: both pointers and lengths are fully checked above. Copy while
+    // the corresponding token buffers are still live.
+    let copy = |p: PSID| unsafe {
+        std::slice::from_raw_parts(p.cast::<u8>(), GetLengthSid(p) as usize).to_vec()
+    };
+    TestTokenContext {
+        token_id: token_id_from(&t),
+        owner: copy(owner),
+        user: copy(user),
+    }
 }

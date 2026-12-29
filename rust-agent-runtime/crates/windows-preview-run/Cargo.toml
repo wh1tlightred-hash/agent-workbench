@@ -23,3 +23,10 @@ serde_json = { version = "=1.0.157", optional = true }
 [[bin]]
 name = "awb-win-preview-run"
 path = "src/main.rs"
+
+# Test-only hosted driver reuses the established isolated B token fixture.
+# No shipping executable accepts a token-setup option.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_System_Threading",
+] }

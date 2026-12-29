@@ -1374,3 +1374,67 @@ impl PrivateWorkspace {
         record.verify(&binding)
     }
 }
+
+// Pure test-only mapping; never expose volume identifiers or concrete paths
+// in an invariant failure. The probe's closed stage classifier owns it.
+#[cfg(test)]
+fn probe_identity_result(volume_matches: bool, path_matches: bool) -> Result<()> {
+    if volume_matches && path_matches {
+        Ok(())
+    } else {
+        Err(PrivateStoreError::UnsafePath)
+    }
+}
+
+// Hosted diagnostic only. Keep production create/open and all ACL predicates
+// unchanged. This uses a separate generated, empty disposable QA base, never
+// the later preview's base/IDs. It cannot confer workspace/dispatch authority.
+#[cfg(test)]
+#[test]
+#[ignore = "explicit isolated hosted base-stage probe only"]
+fn hosted_base_acl_probe() {
+    println!(); // Separate libtest's test-name prefix from evidence.
+    fn checked<T>(stage: &'static str, result: Result<T>) -> T {
+        result.unwrap_or_else(|err| {
+            let fault = match err {
+                PrivateStoreError::UnsafeAcl => "unsafe_acl",
+                PrivateStoreError::UnsafePath => "unsafe_path",
+                PrivateStoreError::Unsupported => "unsupported",
+                PrivateStoreError::AlreadyExists => "already_exists",
+                PrivateStoreError::Io(_) => "io",
+                _ => "other",
+            };
+            eprintln!("DIAGNOSTIC S1 hosted base probe stage={stage} fault={fault}");
+            panic!("hosted private base stage refused");
+        })
+    }
+    assert!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+            && std::env::var("RUNNER_OS").as_deref() == Ok("Windows"),
+        "hosted Windows QA required"
+    );
+    let sid = checked("current_owner", current_owner());
+    let profile = checked("known_folder_profile", local_app_data(&sid));
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random).expect("hosted base probe random identity");
+    let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let leaf = format!("awb-windows-private-store-qa-{id}");
+    let path = profile.path.join(&leaf);
+    let base = checked(
+        "atomic_private_base",
+        Directory::create_private(&path, &sid),
+    );
+    checked(
+        "private_base_recheck",
+        probe_identity_result(
+            base.key.volume == profile.key.volume,
+            base.path == path && base.path.parent() == Some(profile.path.as_path()),
+        ),
+    );
+    // Exact pinned object, owner/ACL, canonical path and volume checks.
+    checked("private_base_recheck", base.verify(&sid));
+    // Leave this unique empty verified fixture to disposable-runner cleanup.
+    // Never drop its no-delete pin and then delete a pathname that could
+    // have changed identity; never sweep any directory.
+    println!("PASS S1 hosted exact base ACL probe");
+}

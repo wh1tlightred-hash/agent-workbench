@@ -90,6 +90,7 @@ dependencies = [
  "awb-windows-private-store",
  "getrandom 0.4.4",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

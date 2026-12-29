@@ -64,3 +64,49 @@ A reaped root is not proof that every descendant terminated. Real controlled
 subprocesses exercise both byte ceilings, encoding faults, missing launch,
 timeout/reaping and inherited writers. They are not native preview or agent
 proof. The four portable gates do not replace any of the five native gates.
+
+### Hosted-only default-owner fixture and base diagnosis
+
+The normal preview still refuses an impersonated process or a token whose
+default owner is not its own TokenUser. It still verifies the actual
+OS-known-folder path and parent ACL, then atomically creates/verifies the
+owner-only protected directory. No account/profile ACL or production
+token policy changes are made.
+
+The hosted workflow separately compiles an **ignored, explicitly selected
+integration-test driver** using the previously checked B storage test fixture,
+and launches that one test executable only after Cargo exits. Its parent
+queries its original token, runs separate negative and positive self-test
+children (distinct token identities, no impersonation), records each original
+default-owner match state, and checks its own exact token/user/owner bytes
+unchanged afterward. The negative child performs the genuine strict
+mismatch-denial control or reports unavailable; a successful hosted gate
+requires the independent negative child to return genuine denial and emit
+its role-specific marker. An unavailable observation fails even if the
+positive child separately denied. The exactly counted global denial records
+must also match the two role observations (one negative, another only if
+the positive initial owner mismatched). If the
+positive child's original owner already matches, it leaves the token alone.
+Otherwise the established fixture first proves actual private-store refusal
+and then sets only that sacrificial child's default-owner field to its
+existing TokenUser. Same token and user, and matching owner, must read back.
+The fixed native check script also independently verifies its own inherited
+owner context. No caller-chosen process, path or task is added to the preview.
+
+A hosted-only, ignored exact private-store unit probe separately uses the
+unchanged native predicates for current owner, known-folder/profile, and
+atomic protected private-base creation/recheck. It creates a random
+disposable **empty** root distinct from the subsequent preview. It leaves that
+verified empty fixture to disposable runner cleanup, avoiding a deletion
+after dropping its identity pin. Refusals emit a closed stage/fault,
+not paths, token identifiers or ACLs. This probe does not replace the
+actual pair or diagnose historical runs retroactively.
+
+The outer hosted driver has a fixed lifetime, bounded log checks, the deadline rechecked at actual observed root exit, and a
+bounded root wait after requesting tree termination; final containment is
+hosted VM disposal. The original two-channel preview capture and all four
+portable and five native observations remain mandatory. The additional
+test/owner/base markers and four complete pinned one-test result lines
+(including timing and end of line) prevent truncated, empty, ignored
+or unrelated suites from satisfying the hosted gate. No native Windows
+acceptance is implied by source checks or synthetic host-token probing.

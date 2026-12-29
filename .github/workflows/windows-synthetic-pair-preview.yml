@@ -29,7 +29,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Disposable GitHub-hosted Windows runner required' }
           if ((& git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected candidate checkout' }
           $base = 'rust-agent-runtime/crates'
-          foreach ($p in @("$base/windows-preview-run/check-native.ps1", "$base/windows-preview-run/Cargo.lock", "$base/windows-preview-run/src/native.rs", "$base/windows-preview-run/smoke-evidence.ps1", "$base/windows-preview-run/test-smoke-evidence.ps1", "$base/windows-preview-run/test-failure-diagnostics.ps1", "$base/windows-preview-run/preview-capture.ps1", "$base/windows-preview-run/test-preview-capture.ps1", "$base/windows-preview-run/test-strict-evidence.ps1", "$base/connector/src/bin/mock_agent.rs", "$base/windows-supervisor/src/main.rs")) {
+          foreach ($p in @("$base/windows-preview-run/check-native.ps1", "$base/windows-preview-run/run-hosted-owner-driver.ps1", "$base/windows-preview-run/hosted-owner-evidence.ps1", "$base/windows-preview-run/test-hosted-owner-evidence.ps1", "$base/windows-preview-run/tests/hosted_owner_driver.rs", "$base/windows-private-store/tests/common/mod.rs", "$base/windows-private-store/src/win.rs", "$base/windows-preview-run/Cargo.lock", "$base/windows-preview-run/Cargo.toml", "$base/windows-private-store/Cargo.toml", "$base/windows-private-store/Cargo.lock", "$base/windows-preview-run/src/native.rs", "$base/windows-preview-run/smoke-evidence.ps1", "$base/windows-preview-run/test-smoke-evidence.ps1", "$base/windows-preview-run/test-failure-diagnostics.ps1", "$base/windows-preview-run/preview-capture.ps1", "$base/windows-preview-run/test-preview-capture.ps1", "$base/windows-preview-run/test-strict-evidence.ps1", "$base/connector/src/bin/mock_agent.rs", "$base/windows-supervisor/src/main.rs")) {
             & git ls-files --error-unmatch $p
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing tracked acceptance input: $p" }
           }
@@ -49,11 +49,19 @@ jobs:
           $script = 'rust-agent-runtime/crates/windows-preview-run/check-native.ps1'
           $log = Join-Path $dir 'native-preview.log'
           $scriptDigest = (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash.ToLowerInvariant()
-          & $script *>&1 | Tee-Object -FilePath $log
+          $driver = 'rust-agent-runtime/crates/windows-preview-run/run-hosted-owner-driver.ps1'
+          & $driver *>&1 | Tee-Object -FilePath $log
           if (-not $?) { throw 'Native preview acceptance script failed' }
           $native = Get-Content -LiteralPath $log -Raw
           # Each accepted marker must occur exactly once, as a complete line.
           $markers = @(
+            'Portable S1 hosted owner gate controls: 22 passed (inert evidence and observations only)',
+            'PASS S1 hosted genuine owner denial role=negative',
+            'PASS S1 hosted negative owner child exited',
+            'PASS S1 hosted positive child owner verified',
+            'PASS S1 hosted native script owner context',
+            'PASS S1 hosted exact base ACL probe',
+            'PASS S1 hosted owner driver and unchanged parent',
             'Portable synthetic observation controls: 27 passed (no native execution)',
             'Portable S1 failure diagnostics: 51 passed (injected captures only)',
             'Portable S1 strict record controls: 61 passed (inert fixtures only)',
@@ -67,6 +75,9 @@ jobs:
           foreach ($marker in $markers) {
             if ([regex]::Matches($native, ('(?m)^' + [regex]::Escape($marker) + '\r?$')).Count -ne 1) { throw "Required native evidence absent or duplicated: $marker" }
           }
+          . 'rust-agent-runtime/crates/windows-preview-run/hosted-owner-evidence.ps1'
+          if (!(Test-HostedOwnerEvidence $native)) {throw 'Independent role-bound owner denial evidence incomplete'}
+          if (!(Test-HostedTestResults $native)) {throw 'Expected four actual complete hosted owner/base test successes'}
           & git diff --exit-code HEAD --
           if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $script -Algorithm SHA256).Hash.ToLowerInvariant() -cne $scriptDigest) { throw 'Tracked candidate changed during acceptance' }
           [ordered]@{
