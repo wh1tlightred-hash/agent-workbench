@@ -39,7 +39,7 @@ $alt=Copy-Row $row; $alt.view.dispatch_count=2
 Assert-True (!(Test-MalformedEvidence $alt)) 'redispatch'
 Assert-True (!(Test-SameView $row.view $alt.view)) 'recovered view mismatch'
 $hash=Copy-Row @{version=1;mode='synthetic';action='refused';stage='preflight_digest';reason='digest_mismatch';member='fixture'}
-$hc=@{Code=4;Out=(Json $hash);Err=''}
+$hc=@{CaptureFailed=$false;CaptureFault='none';Termination='exited';Code=4;Out=(Json $hash);Err=''}
 Assert-True (Test-DigestMismatch $hc 'fixture') 'exact comparison'
 Assert-True (!(Test-DigestMismatch $hc 'supervisor')) 'wrong bundle member'
 foreach($code in @(0,2,3,5,6)) {
@@ -53,14 +53,15 @@ Assert-True (!(Test-DigestMismatch $alt 'fixture')) 'unrelated failure'
 $alt=$hc.Clone(); $h=Copy-Row $hash; $h|Add-Member NoteProperty 'private_path' 'must-not-pass';$alt.Out=Json $h
 Assert-True (!(Test-DigestMismatch $alt 'fixture')) 'unexpected private field'
 $t=@{version=1;mode='synthetic';action='inspection_ticket';base_id=$base;workspace_id=$workspace}
-$f=@{version=1;mode='synthetic';action='uncertain';stage='after_dispatch_attempt';reason='final_checkpoint_guard_rejected';next='inspect_only';base_id=$base;workspace_id=$workspace}
-$cap=@{Code=6;Out=(Json $f);Err=(Json $t)}
+$f=@{version=1;mode='synthetic';action='uncertain';stage='after_dispatch_attempt';reason='final_checkpoint_guard_rejected';next='inspect_only';base_id=$base;workspace_id=$workspace;step='FinalCheckpoint';fault='checkpoint_guard_rejected'}
+$cap=@{CaptureFailed=$false;CaptureFault='none';Termination='exited';Code=6;Out=(Json $f);Err=(Json $t)}
 $recovered=Read-CheckpointUncertainty $cap
 Assert-True ($recovered.base_id -ceq $base -and $recovered.workspace_id -ceq $workspace) 'checked checkpoint ticket'
 $alt=$cap.Clone(); $alt.Code=3
 Assert-True (Must-Throw {Read-CheckpointUncertainty $alt}) 'ordinary refusal is not checkpoint failure'
-$alt=$cap.Clone(); $ff=$f.Clone(); $ff.reason='inspect_required';$alt.Out=Json $ff
-Assert-True (Must-Throw {Read-CheckpointUncertainty $alt}) 'different post-attempt error'
+$alt=$cap.Clone(); $ff=$f.Clone(); $ff.reason='inspect_required';$ff.fault='ledger_storage';$alt.Out=Json $ff
+$ordinary=Read-Uncertainty $alt
+Assert-True ($ordinary.step -ceq 'FinalCheckpoint' -and $ordinary.reason -ceq 'inspect_required' -and $ordinary.fault -ceq 'ledger_storage' -and (Must-Throw {Read-CheckpointUncertainty $alt})) 'valid ordinary uncertainty is independently refused by checkpoint gate'
 $alt=$cap.Clone();$tt=$t.Clone();$tt.workspace_id=$other;$alt.Err=Json $tt
 Assert-True (Must-Throw {Read-CheckpointUncertainty $alt}) 'swapped diagnostic locators'
 $alt=$cap.Clone();$alt.Err=''

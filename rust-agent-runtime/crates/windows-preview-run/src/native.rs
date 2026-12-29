@@ -1,6 +1,6 @@
 //! Opt-in one-shot. Never imported by Tauri, the product runtime, or a daemon.
 use crate::Action;
-use agent_workbench::host_lock::HostOwnership;
+use agent_workbench::host_lock::{HostLockError, HostOwnership};
 use awb_agent_contract::{
     ArtifactKey, DispatchIdentity, FanoutGraphDraft, FanoutReviewGraph, ReviewCatalog, ReviewPlan,
     ReviewerNode, Role, UnknownReason, WorkOrderDraft, WorkerNode,
@@ -12,7 +12,9 @@ use awb_synthetic_agent_cli::{
     ConnectorError, ConnectorSettlement, RESULT_ARTIFACT_NAME, multi_reviewer_descriptor,
     multi_worker_descriptor, windows_pair::settle_in_dedicated_pair,
 };
-use awb_windows_private_store::{PrivateBase, PrivateWorkspace, StorageFile, WorkspaceMarker};
+use awb_windows_private_store::{
+    PrivateBase, PrivateStoreError, PrivateWorkspace, StorageFile, WorkspaceMarker,
+};
 use serde_json::{Value, json};
 use std::{
     error::Error,
@@ -30,6 +32,7 @@ fn invalid(m: &'static str) -> io::Error {
 enum EvidenceTag {
     DigestMismatch(&'static str),
     CheckpointGuardRejected,
+    Settlement(ConnectorError),
 }
 impl std::fmt::Display for EvidenceTag {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -53,30 +56,149 @@ impl Ticket {
         Ok(())
     }
 }
+// Identifies the operation that failed, never a guessed root cause or arbitrary
+// exception. Only closed variants and static tokens reach the diagnostic wire.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Step {
+    Pins,
+    Identity,
+    Graph,
+    BundleHost,
+    FixtureMetadata,
+    FixtureHashRead,
+    SupervisorMetadata,
+    SupervisorHashRead,
+    BaseCreate,
+    WorkspaceCreate,
+    InitialOwner,
+    LedgerCreate,
+    InitialCheckpoint,
+    PublishMarker,
+    VerifyMarker,
+    SessionWorkspace,
+    SessionOwner,
+    SessionRecover,
+    Catalog,
+    Ticket,
+    WorkerAdmission,
+    WorkerReserve,
+    WorkerActivate,
+    WorkerBegin,
+    WorkerSettlement,
+    WorkerEvidence,
+    ArtifactPublish,
+    ArtifactRead,
+    Handoff,
+    ReviewerAdmission,
+    ReviewerReserve,
+    ReviewerActivate,
+    ReviewerBegin,
+    ReviewerSettlement,
+    ReviewerEvidence,
+    Status,
+    FinalCheckpoint,
+    InspectBase,
+}
+impl Step {
+    fn role(job: u32, worker: Self, reviewer: Self) -> Self {
+        if job == 1 { worker } else { reviewer }
+    }
+}
+fn connector_fault(error: ConnectorError) -> &'static str {
+    match error {
+        ConnectorError::InvalidFixture => "connector_invalid_fixture",
+        ConnectorError::WrongDescriptor => "connector_wrong_descriptor",
+        ConnectorError::InvalidEnvelope => "connector_invalid_envelope",
+        ConnectorError::Cancelled => "connector_cancelled",
+        ConnectorError::TimedOut => "connector_timed_out",
+        ConnectorError::Spawn => "connector_spawn",
+        ConnectorError::Unsupported => "connector_unsupported",
+        ConnectorError::Input => "connector_input",
+        ConnectorError::Read => "connector_read",
+        ConnectorError::OutputLimit => "connector_output_limit",
+        ConnectorError::DiagnosticLimit => "connector_diagnostic_limit",
+        ConnectorError::Protocol => "connector_protocol",
+        ConnectorError::MalformedEventJson => "connector_malformed_event_json",
+        ConnectorError::CleanupUnconfirmed => "connector_cleanup_unconfirmed",
+    }
+}
+fn safe_fault(e: &(dyn Error + 'static)) -> &'static str {
+    if let Some(tag) = e.downcast_ref::<EvidenceTag>() {
+        match tag {
+            EvidenceTag::CheckpointGuardRejected => "checkpoint_guard_rejected",
+            EvidenceTag::DigestMismatch(_) => "digest_mismatch",
+            EvidenceTag::Settlement(error) => connector_fault(*error),
+        }
+    } else if let Some(error) = e.downcast_ref::<ConnectorError>() {
+        connector_fault(*error)
+    } else if let Some(error) = e.downcast_ref::<PrivateStoreError>() {
+        match error {
+            PrivateStoreError::Unsupported => "store_unsupported",
+            PrivateStoreError::InvalidId => "store_invalid_id",
+            PrivateStoreError::UnsafePath => "store_unsafe_path",
+            PrivateStoreError::UnsafeAcl => "store_unsafe_acl",
+            PrivateStoreError::AlreadyExists => "store_exists",
+            PrivateStoreError::Missing => "store_missing",
+            PrivateStoreError::InvalidData => "store_invalid_data",
+            PrivateStoreError::PinMismatch => "store_pin_mismatch",
+            PrivateStoreError::Io(_) => "store_io",
+            PrivateStoreError::PublicationUncertain => "store_publication_uncertain",
+        }
+    } else if let Some(error) = e.downcast_ref::<HostLockError>() {
+        match error {
+            HostLockError::Busy => "owner_busy",
+            HostLockError::UnsafePath => "owner_unsafe_path",
+            HostLockError::Io(_) => "owner_io",
+        }
+    } else if let Some(error) = e.downcast_ref::<Le>() {
+        match error {
+            Le::Storage => "ledger_storage",
+            Le::StaleRevision => "ledger_stale_revision",
+            Le::CorruptStore => "ledger_corrupt_store",
+            Le::ForeignStore => "ledger_foreign_store",
+            _ => "ledger_other",
+        }
+    } else if let Some(error) = e.downcast_ref::<io::Error>() {
+        match error.kind() {
+            io::ErrorKind::NotFound => "io_not_found",
+            io::ErrorKind::PermissionDenied => "io_permission_denied",
+            io::ErrorKind::Other => "checked_refusal",
+            _ => "io_other",
+        }
+    } else {
+        "checked_refusal"
+    }
+}
+fn no_evidence(settlement: &ConnectorSettlement) -> Box<dyn Error> {
+    match settlement.error() {
+        Some(error) => Box::new(EvidenceTag::Settlement(error)),
+        None => Box::new(invalid("no exact scoped evidence")),
+    }
+}
 pub(crate) enum Failure {
-    Preflight,
+    Preflight(Step, &'static str),
     Digest(&'static str),
-    Inspect,
-    Uncertain(Ticket, &'static str),
+    Inspect(Step, &'static str),
+    Uncertain(Ticket, &'static str, Step, &'static str),
 }
 impl Failure {
     pub(crate) fn reply(self) -> (u8, Value) {
         match self {
-            Self::Preflight => (
+            Self::Preflight(step, fault) => (
                 3,
-                json!({"version":1,"mode":"synthetic","action":"refused","stage":"pre_dispatch","reason":"preflight_refused"}),
+                json!({"version":1,"mode":"synthetic","action":"refused","stage":"pre_dispatch","reason":"preflight_refused","step":format!("{step:?}"),"fault":fault}),
             ),
             Self::Digest(member) => (
                 4,
                 json!({"version":1,"mode":"synthetic","action":"refused","stage":"preflight_digest","reason":"digest_mismatch","member":member}),
             ),
-            Self::Inspect => (
+            Self::Inspect(step, fault) => (
                 5,
-                json!({"version":1,"mode":"synthetic","action":"inspect_failed","reason":"checked_inspection_unavailable","spawned_now":false}),
+                json!({"version":1,"mode":"synthetic","action":"inspect_failed","reason":"checked_inspection_unavailable","spawned_now":false,"step":format!("{step:?}"),"fault":fault}),
             ),
-            Self::Uncertain(t, reason) => (
+            Self::Uncertain(t, reason, step, fault) => (
                 6,
-                json!({"version":1,"mode":"synthetic","action":"uncertain","stage":"after_dispatch_attempt","reason":reason,"base_id":t.base,"workspace_id":t.workspace,"next":"inspect_only"}),
+                json!({"version":1,"mode":"synthetic","action":"uncertain","stage":"after_dispatch_attempt","reason":reason,"base_id":t.base,"workspace_id":t.workspace,"next":"inspect_only","step":format!("{step:?}"),"fault":fault}),
             ),
         }
     }
@@ -104,22 +226,37 @@ fn exact_pin(s: Option<&'static str>) -> R<&'static str> {
     })
     .ok_or_else(|| invalid("compile-time enrollment missing or invalid").into())
 }
-fn preflight_installation(fixture: &str, helper: &str) -> R<()> {
+fn preflight_installation(fixture: &str, helper: &str, step: &mut Step) -> R<()> {
+    *step = Step::BundleHost;
     use std::os::windows::fs::MetadataExt;
     let exe = std::env::current_exe()?.canonicalize()?;
     if exe.file_name().and_then(|n| n.to_str()) != Some("awb-win-preview-run.exe") {
         return Err(invalid("dedicated preview host required").into());
     }
     let root = exe.parent().ok_or_else(|| invalid("missing bundle"))?;
-    for (name, expected, member) in [
-        ("awb-mock-agent.exe", fixture, "fixture"),
-        ("awb-win-synthetic-supervisor.exe", helper, "supervisor"),
+    for (name, expected, member, metadata_step, hash_step) in [
+        (
+            "awb-mock-agent.exe",
+            fixture,
+            "fixture",
+            Step::FixtureMetadata,
+            Step::FixtureHashRead,
+        ),
+        (
+            "awb-win-synthetic-supervisor.exe",
+            helper,
+            "supervisor",
+            Step::SupervisorMetadata,
+            Step::SupervisorHashRead,
+        ),
     ] {
+        *step = metadata_step;
         let path = root.join(name);
         let m = std::fs::symlink_metadata(&path)?;
         if !m.is_file() || m.file_attributes() & 0x400 != 0 || path.canonicalize()? != path {
             return Err(invalid("unsafe enrolled member").into());
         }
+        *step = hash_step;
         let digest = awb_synthetic_agent_cli::fixture_digest(&path)?;
         let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
         if actual != expected {
@@ -213,9 +350,18 @@ fn flush_close(
     w.verify_ledger_paths(true)?;
     Ok(())
 }
-fn initialize(base: &PrivateBase, ws: &str, p: &ReviewPlan, m: &WorkspaceMarker) -> R<()> {
+fn initialize(
+    base: &PrivateBase,
+    ws: &str,
+    p: &ReviewPlan,
+    m: &WorkspaceMarker,
+    step: &mut Step,
+) -> R<()> {
+    *step = Step::WorkspaceCreate;
     let w = base.create_workspace(ws)?;
+    *step = Step::InitialOwner;
     let o = owner(&w, false)?;
+    *step = Step::LedgerCreate;
     let grants = vec![
         RouteGrant::synthetic(p.worker_descriptor(), 1)?,
         RouteGrant::synthetic(p.reviewer_descriptor(), 1)?,
@@ -231,8 +377,11 @@ fn initialize(base: &PrivateBase, ws: &str, p: &ReviewPlan, m: &WorkspaceMarker)
         Some(p.clone()),
         |s, path| checked(&w, &o, false, s, path),
     )?;
+    *step = Step::InitialCheckpoint;
     flush_close(l, &w, &o, CheckpointMode::Normal)?;
+    *step = Step::PublishMarker;
     w.publish_marker(m)?;
+    *step = Step::VerifyMarker;
     w.verify_marker(m)?;
     Ok(())
 }
@@ -245,11 +394,21 @@ struct Stage<'a> {
     job: u32,
     instruction: &'a str,
     handoff: Option<ArtifactKey>,
+    diagnostic: &'a mut Step,
 }
 impl Session {
-    fn open(b: &PrivateBase, wid: &str, p: &ReviewPlan, m: &WorkspaceMarker) -> R<Self> {
+    fn open(
+        b: &PrivateBase,
+        wid: &str,
+        p: &ReviewPlan,
+        m: &WorkspaceMarker,
+        step: &mut Step,
+    ) -> R<Self> {
+        *step = Step::SessionWorkspace;
         let w = b.open_workspace_checked(wid, m)?;
+        *step = Step::SessionOwner;
         let owner = owner(&w, true)?;
+        *step = Step::SessionRecover;
         let ledger = Ledger::recover_checked(owner.db_path(), wid, Some(p), |s, path| {
             checked(&w, &owner, true, s, path)
         })?;
@@ -279,7 +438,9 @@ impl Session {
             job,
             instruction,
             handoff,
+            diagnostic,
         } = stage;
+        *diagnostic = Step::role(job, Step::WorkerAdmission, Step::ReviewerAdmission);
         let scope = g.task_scope(job, 1)?;
         let role = if job == 1 {
             Role::Worker
@@ -309,6 +470,7 @@ impl Session {
         )?;
         let seq = u64::from(job) * 2 - 1;
         let reserve_key = RequestKey::new(client, seq)?;
+        *diagnostic = Step::role(job, Step::WorkerReserve, Step::ReviewerReserve);
         let mut prepared = self
             .guarded(|l| {
                 // The diagnostic flush happened before the private pre-check;
@@ -318,12 +480,15 @@ impl Session {
             })?
             .prepared
             .ok_or_else(|| invalid("no new reservation"))?;
+        *diagnostic = Step::role(job, Step::WorkerActivate, Step::ReviewerActivate);
         let permit = self
             .guarded(|l| l.activate(RequestKey::new(client, seq + 1)?, &mut prepared, c))?
             .permit
             .ok_or_else(|| invalid("no new activation"))?;
+        *diagnostic = Step::role(job, Step::WorkerBegin, Step::ReviewerBegin);
         let worker = self.guarded(|l| l.begin_synthetic(permit, c))?;
         let identity = worker.identity().clone();
+        *diagnostic = Step::role(job, Step::WorkerSettlement, Step::ReviewerSettlement);
         Ok((
             identity,
             settle_in_dedicated_pair(
@@ -345,7 +510,9 @@ impl Session {
 pub(crate) fn run(action: Action) -> Result<Value, Failure> {
     let inspect = matches!(action, Action::Inspect(..));
     let mut ticket = None;
-    run_inner(action, &mut ticket).map_err(|err| {
+    let mut step = Step::Pins;
+    run_inner(action, &mut ticket, &mut step).map_err(|err| {
+        let fault = safe_fault(err.as_ref());
         let tag = err.downcast_ref::<EvidenceTag>();
         if let Some(t) = ticket {
             Failure::Uncertain(
@@ -355,43 +522,52 @@ pub(crate) fn run(action: Action) -> Result<Value, Failure> {
                 } else {
                     "inspect_required"
                 },
+                step,
+                fault,
             )
         } else if inspect {
-            Failure::Inspect
+            Failure::Inspect(step, fault)
         } else if let Some(EvidenceTag::DigestMismatch(member)) = tag {
             Failure::Digest(member)
         } else {
-            Failure::Preflight
+            Failure::Preflight(step, fault)
         }
     })
 }
-fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
+fn run_inner(action: Action, attempted: &mut Option<Ticket>, step: &mut Step) -> R<Value> {
     // No flags, environment variables or UI parameters can supply pins. An
     // unavailable build refuses before making a private directory.
     let fixture = exact_pin(option_env!("AWB_FIXED_MOCK_AGENT_SHA256"))?;
     let helper = exact_pin(option_env!("AWB_FIXED_WIN_SUPERVISOR_SHA256"))?;
+    *step = Step::Identity;
     let (bid, wid) = match &action {
         Action::Inspect(b, w) => (b.clone(), w.clone()),
         _ => (id()?, id()?),
     };
+    *step = Step::Graph;
     let g = graph(&wid, fixture)?;
     let p = ReviewPlan::Fanout(g.clone());
     let m = WorkspaceMarker::new(p.clone(), Some(helper))?;
     if matches!(action, Action::Inspect(..)) {
         // Recovery increments ownership epoch but constructs no catalog,
         // envelope, worker or executable. Stored receipts never authorize a run.
+        *step = Step::InspectBase;
         let b = PrivateBase::open_qa(&bid)?;
-        let s = Session::open(&b, &wid, &p, &m)?;
+        let s = Session::open(&b, &wid, &p, &m, step)?;
+        *step = Step::Status;
         let view = s.view()?;
+        *step = Step::FinalCheckpoint;
         s.close(CheckpointMode::Normal)?;
         return Ok(
             json!({"version":1,"mode":"synthetic","action":"inspect","base_id":bid,"workspace_id":wid,"spawned_now":false,"view":view}),
         );
     }
-    preflight_installation(fixture, helper)?;
+    preflight_installation(fixture, helper, step)?;
+    *step = Step::BaseCreate;
     let b = PrivateBase::create_new_qa(&bid)?;
-    initialize(&b, &wid, &p, &m)?;
-    let mut s = Session::open(&b, &wid, &p, &m)?;
+    initialize(&b, &wid, &p, &m, step)?;
+    let mut s = Session::open(&b, &wid, &p, &m, step)?;
+    *step = Step::Catalog;
     let mut c = ReviewCatalog::new(g.workspace_epoch(), g.project_id(), g.goal_id())?;
     c.register_connector(multi_worker_descriptor())?;
     c.register_connector(multi_reviewer_descriptor())?;
@@ -409,6 +585,7 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
         base: bid.clone(),
         workspace: wid.clone(),
     };
+    *step = Step::Ticket;
     ticket.announce()?;
     let (worker_id, worker) = s.dispatch(
         &mut c,
@@ -418,9 +595,11 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
             job: 1,
             instruction,
             handoff: None,
+            diagnostic: step,
         },
         || *attempted = Some(ticket),
     )?;
+    *step = Step::WorkerEvidence;
     let completed = Phase::Terminal {
         outcome: Terminal::Completed,
     };
@@ -446,9 +625,11 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
             || !matches!(status.runs, [r] if r.identity() == &worker_id
                 && r.phase() == expected && r.event_sha256().is_none() && r.predecessor().is_none())
         {
-            return Err(invalid("malformed evidence not established").into());
+            return Err(no_evidence(&worker));
         }
+        *step = Step::Status;
         let v = s.view()?;
+        *step = Step::FinalCheckpoint;
         s.close(CheckpointMode::Normal)?;
         return Ok(
             json!({"version":1,"mode":"synthetic","action":"malformed","parser_rejection":"malformed_event_json","worker_dispatch_id":worker_id.dispatch_id,"worker_root_exit_observed":true,"base_id":bid,"workspace_id":wid,"worker_spawn_observed":true,"reviewer_spawn_observed":false,"view":v}),
@@ -459,10 +640,8 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
         .report
         .as_ref()
         .and_then(|r| r.completion())
-        .ok_or_else(|| invalid("no scoped worker completion"))?;
-    let text = worker
-        .text()
-        .ok_or_else(|| invalid("no exact worker result"))?;
+        .ok_or_else(|| no_evidence(&worker))?;
+    let text = worker.text().ok_or_else(|| no_evidence(&worker))?;
     let durable = s.ledger.status()?.runs.iter().any(|r| {
         r.identity() == receipt.identity()
             && r.phase() == completed
@@ -476,12 +655,15 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
         || !worker.process_spawned()
         || worker.declared_artifact().is_none()
     {
-        return Err(invalid("worker not durably completed").into());
+        return Err(no_evidence(&worker));
     }
+    *step = Step::ArtifactPublish;
     let published = s.w.publish_artifact(receipt, text)?;
+    *step = Step::ArtifactRead;
     let verified = s.w.read_artifact(&published, receipt)?;
     // --run-synthetic-pair authorizes exactly these two fixed public stages,
     // not production/human handoff. The capability is live, never recreated.
+    *step = Step::Handoff;
     let approved = c.approve_fanout_handoff(&g, receipt, RESULT_ARTIFACT_NAME, verified, 2)?;
     let (reviewer_id, reviewer) = s.dispatch(
         &mut c,
@@ -491,12 +673,14 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
             job: 2,
             instruction: "fixture:review",
             handoff: Some(approved.key.clone()),
+            diagnostic: step,
         },
         || (),
     )?;
+    *step = Step::ReviewerEvidence;
     let verdict = reviewer
         .review_verdict()
-        .ok_or_else(|| invalid("no scoped reviewer verdict"))?;
+        .ok_or_else(|| no_evidence(&reviewer))?;
     if reviewer.settlement.phase != completed
         || !reviewer.process_spawned()
         || !reviewer.root_exit_observed()
@@ -504,9 +688,11 @@ fn run_inner(action: Action, attempted: &mut Option<Ticket>) -> R<Value> {
         || verdict.producer != *receipt.identity()
         || verdict.reviewed_sha256 != published.content_sha256()
     {
-        return Err(invalid("reviewer did not review this producer").into());
+        return Err(no_evidence(&reviewer));
     }
+    *step = Step::Status;
     let v = s.view()?;
+    *step = Step::FinalCheckpoint;
     let checkpoint = CheckpointMode::Normal;
     #[cfg(feature = "checkpoint-refusal-fixture")]
     let checkpoint = if matches!(action, Action::CheckpointRefusal) {

@@ -31,3 +31,36 @@ smoke inspects the original ticket twice using the ordinary binary, with no
 rerun or new role. This verifies recovery of the confirmed ledger history,
 not general publication or provider execution. `test-smoke-evidence.ps1`
 exercises the portable evidence predicates only; it is **not** Windows QA.
+
+### Failed native-run diagnostics
+The acceptance runner keeps a nonzero exit a failure. It records its actual
+integer code and only allowlisted scalar step/fault tags, never exception text,
+raw fixture output or local paths. Tags identify the checked operation and
+observed error category; they do not assert the underlying cause. For an
+unexpected exit 6 only, it verifies both bounded records agree on the same
+canonical inspection locators, then attempts one checked fresh inspection,
+reports only validated durable counts/IDs/phase, and fails the original smoke
+regardless of the inspection result. Other or malformed replies do not trigger
+inspection. The portable injection regression exercises the exact production
+failure branches without a native process or model. It does not prove Windows
+acceptance or that the observed R2 native failure is repaired.
+
+The R4 diagnostic gate rejects duplicate decoded JSON keys before conversion,
+then checks exact case-sensitive field names, value types and nullable fields.
+Missing and empty installation-file controls require different native
+operation/fault pairs; unsupported commands require the exact expected line.
+A ticket may have been written before a pre-reservation refusal; that never
+authorizes an inspection. Only the original unexpected run with an unambiguous
+exit-6 ticket can trigger a single diagnostic inspect. The dedicated checkpoint
+control still requires its two explicit inspections and a complete ledger pair.
+
+The two redirected streams each use a fixed 65,537-byte buffer (64 KiB plus
+one overflow byte), a strict UTF-8 decoder and concurrent bounded reads. The
+run deadline is 60 s; an observed root exit allows at most 5 s to drain; a
+failed capture can request tree termination and waits at most 5 s for the
+root to exit. Failure returns **no** partial channel. The typed cause and an
+observed root exit (or explicitly unknown code) remain separate.
+A reaped root is not proof that every descendant terminated. Real controlled
+subprocesses exercise both byte ceilings, encoding faults, missing launch,
+timeout/reaping and inherited writers. They are not native preview or agent
+proof. The four portable gates do not replace any of the five native gates.

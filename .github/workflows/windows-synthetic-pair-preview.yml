@@ -29,7 +29,7 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw 'Disposable GitHub-hosted Windows runner required' }
           if ((& git rev-parse HEAD).Trim() -cne $env:GITHUB_SHA) { throw 'Unexpected candidate checkout' }
           $base = 'rust-agent-runtime/crates'
-          foreach ($p in @("$base/windows-preview-run/check-native.ps1", "$base/windows-preview-run/Cargo.lock", "$base/windows-preview-run/src/native.rs", "$base/windows-preview-run/smoke-evidence.ps1", "$base/windows-preview-run/test-smoke-evidence.ps1", "$base/connector/src/bin/mock_agent.rs", "$base/windows-supervisor/src/main.rs")) {
+          foreach ($p in @("$base/windows-preview-run/check-native.ps1", "$base/windows-preview-run/Cargo.lock", "$base/windows-preview-run/src/native.rs", "$base/windows-preview-run/smoke-evidence.ps1", "$base/windows-preview-run/test-smoke-evidence.ps1", "$base/windows-preview-run/test-failure-diagnostics.ps1", "$base/windows-preview-run/preview-capture.ps1", "$base/windows-preview-run/test-preview-capture.ps1", "$base/windows-preview-run/test-strict-evidence.ps1", "$base/connector/src/bin/mock_agent.rs", "$base/windows-supervisor/src/main.rs")) {
             & git ls-files --error-unmatch $p
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing tracked acceptance input: $p" }
           }
@@ -55,6 +55,9 @@ jobs:
           # Each accepted marker must occur exactly once, as a complete line.
           $markers = @(
             'Portable synthetic observation controls: 27 passed (no native execution)',
+            'Portable S1 failure diagnostics: 51 passed (injected captures only)',
+            'Portable S1 strict record controls: 61 passed (inert fixtures only)',
+            'Portable S1 bounded process capture: 11 passed (controlled subprocesses only)',
             'PASS S1 native positive pair and same-dispatch inspect',
             'PASS S1 native negative verdict and same-dispatch inspect',
             'PASS S1 native parser rejection and held-slot inspect',
